@@ -1,0 +1,25 @@
+# Eros Automation
+# Install: pip install -r requirements.txt
+
+# MCP server & client
+fastmcp>=2.0
+mcp>=1.0
+
+# Reasoning LLM (Qwen2.5-VL)
+torch>=2.0
+transformers>=4.45
+accelerate
+
+# Image handling & API
+Pillow>=10.0
+requests>=2.28
+numpy==1.26.4
+soundfile==0.13.1
+librosa==0.11.0
+tritonclient[http]==2.66.0
+praat-parselmouth==0.4.7
+
+# Web server for custom HTML UI
+fastapi>=0.115
+uvicorn[standard]>=0.30
+
