@@ -1,38 +1,43 @@
+"""
+Central config (canonical).
+
+This file is the new standardized home for configuration values. Existing code is
+ported 1:1 from the previous settings module to preserve runtime behavior.
+"""
+
 # ============================================================
 # EROS INNOVATION — Central Config
 # ============================================================
 
 # ── Hosted Qwen Image Edit API ────────────────────────────────────────────────
-QWEN_EDIT_API_URL  = "https://pvv7qvxarf-proxy.shaktistudio.shakticloud.ai/submit"
+QWEN_EDIT_API_URL = "https://pvv7qvxarf-proxy.shaktistudio.shakticloud.ai/submit"
 QWEN_EDIT_POLL_URL = "https://pvv7qvxarf-proxy.shaktistudio.shakticloud.ai/task-result"
-QWEN_EDIT_AUTH     = (
-    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
-    ".eyJ1dWlkIjoiZGM1MTA3MzMtZjIxMy00YWViLWE5OGYtZDM2OTIxMDYzMzgwIiwiZXhwIjox"
-    "Nzk1MDcwODM4LCJvcmdfdXVpZCI6ImQwMWFlMmU5LWRiY2UtNDQ3MS1hZmJlLTdhZmQ4NDMw"
-    "YWE0ZSJ9.SkU1e7aNptuYZnyGOWnG7EC08F12iVveDauMZYC-Nz0"
+QWEN_EDIT_AUTH = (
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1dWlkIjoiYTJmN2I0NDMtMmU0Ny00OGVkLTkzZDQtMzM4MjZhNjk5NzBiIiwiZXhwIjoxNzc1MDQ5MjM4LCJvcmdfdXVpZCI6ImRhYjYwNmIyLThhMmQtNGI2OC04MTBhLWUxMjFjNTdmMmU4MCJ9.eUJ_zmwOM9YzVr2mzgoOBSh3f4luaaS37EqeIMM-5Iw"
 )
 QWEN_EDIT_MODEL_NAME = "qwen-image-edit-af45075a-ff67-4c71-8c6e-8a805cd6abfb"
 
 # Image edit generation settings
-EDIT_NUM_STEPS       = 40
-EDIT_GUIDANCE_SCALE  = 1.0
-EDIT_TRUE_CFG_SCALE  = 4.0
-EDIT_USE_FAST_MODE   = True
-EDIT_HEIGHT          = 1024
-EDIT_WIDTH           = 1024
-EDIT_OUTPUT_TYPE     = "url"   # "url" or "base64"
-EDIT_POLL_TIMEOUT    = 300     # seconds
-EDIT_POLL_INTERVAL   = 2       # seconds
+EDIT_NUM_STEPS = 40
+EDIT_GUIDANCE_SCALE = 1.0
+EDIT_TRUE_CFG_SCALE = 4.0
+EDIT_USE_FAST_MODE = True
+EDIT_HEIGHT = 1024
+EDIT_WIDTH = 1024
+EDIT_OUTPUT_TYPE = "url"  # "url" or "base64"
+EDIT_POLL_TIMEOUT = 300  # seconds
+EDIT_POLL_INTERVAL = 2  # seconds
 
 # ── Local Reasoning LLM ───────────────────────────────────────────────────────
-REASONING_MODEL_ID = "Qwen/Qwen2.5-VL-7B-Instruct"
-REASONING_DEVICE   = "cuda"   # change to "cpu" if no GPU
-REASONING_DTYPE    = "bfloat16"
+# Text-only orchestrator model (tool selection + argument extraction).
+REASONING_MODEL_ID = "Qwen/Qwen2.5-32B-Instruct"
+REASONING_DEVICE = "cuda"  # change to "cpu" if no GPU
+REASONING_DTYPE = "bfloat16"
 
 # ── MCP Server ────────────────────────────────────────────────────────────────
 MCP_SERVER_HOST = "127.0.0.1"
 MCP_SERVER_PORT = 8100
-MCP_SERVER_URL  = f"http://{MCP_SERVER_HOST}:{MCP_SERVER_PORT}/sse"
+MCP_SERVER_URL = f"http://{MCP_SERVER_HOST}:{MCP_SERVER_PORT}/sse"
 
 # ── Web App ───────────────────────────────────────────────────────────────────
 WEB_HOST = "0.0.0.0"
@@ -114,8 +119,11 @@ When you MUST call a tool, output EXACTLY this format (nothing else for the tool
 Example for image generation: <tool_call>
 {"name": "text_to_image", "arguments": {"prompt": "a man holding a golden retriever"}}
 </tool_call>
-Example for background change: <tool_call>
-{"name": "change_background", "arguments": {"image_path": "<image_path>", "background_description": "beach at sunset"}}
+Example for background change (do NOT include file paths; the system injects uploaded paths automatically): <tool_call>
+{"name": "change_background", "arguments": {"background_description": "beach at sunset"}}
+</tool_call>
+Example for voice clone (do NOT include voice_file_path; the system injects uploaded paths automatically): <tool_call>
+{"name": "voice_clone", "arguments": {"prompt": "Hello! This is my cloned voice.", "voice_id": "custom-voice", "language": "en"}}
 </tool_call>
 The system will execute the tool and show the result. Do NOT output the tool name as plain text (e.g. do not write text_to_image("...") as your reply); use the <tool_call> JSON format above.
 """

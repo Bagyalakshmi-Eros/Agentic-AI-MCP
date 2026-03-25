@@ -1,25 +1,16 @@
-"""
-Session & memory store (JSON on disk).
-
-Ported from `Bagya/memory/store.py` but writes into project-level `data/memory/`.
-"""
+from __future__ import annotations
 
 import json
-import os
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-
-def _project_root() -> Path:
-    # .../Eros Automation/src/eros_automation/memory/store.py -> root is parents[3]
-    return Path(__file__).resolve().parents[3]
+from modules.paths import MEMORY_DIR
 
 
-DATA_DIR = _project_root() / "data" / "memory"
-SESSION_FILE = DATA_DIR / "sessions.json"
-MEMORY_FILE = DATA_DIR / "long_term_memory.json"
+SESSION_FILE = MEMORY_DIR / "sessions.json"
+MEMORY_FILE = MEMORY_DIR / "long_term_memory.json"
 
 
 def _load(path: Path) -> dict:

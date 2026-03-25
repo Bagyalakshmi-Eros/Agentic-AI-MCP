@@ -1,14 +1,16 @@
 """
 MCP Server (FastMCP) exposing image + audio tools.
 
-Ported from `Bagya/mcp_server/server.py` with package imports and output paths
-normalized under project-level `data/outputs/`.
+Ported 1:1 from the previous MCP server implementation. Output paths remain
+project-level `data/outputs/`.
 """
 
+from __future__ import annotations
+
 import base64
+import hashlib
 import os
 import time
-from pathlib import Path
 from typing import Optional
 
 import librosa
@@ -21,22 +23,15 @@ from tritonclient.http import InferInput, InferRequestedOutput
 
 from fastmcp import FastMCP
 
-from eros_automation.config.settings import (
+from modules.config import (
     BACKGROUND_PROMPT_TEMPLATE,
     COLORIZE_PROMPT,
     GRAYSCALE_PROMPT,
     MCP_SERVER_HOST,
     MCP_SERVER_PORT,
 )
-from eros_automation.services.qwen_api_client import call_image_edit_api
-
-
-def _project_root() -> Path:
-    # .../Eros Automation/src/eros_automation/mcp/server.py -> root is parents[3]
-    return Path(__file__).resolve().parents[3]
-
-
-OUTPUT_DIR = _project_root() / "data" / "outputs"
+from modules.infra.qwen_api_client import call_image_edit_api
+from modules.paths import OUTPUT_DIR
 
 
 def _ensure_output_dir() -> None:
@@ -88,9 +83,7 @@ def change_background(image_path: str, background_description: str) -> dict:
     print(f"  image_path             = {image_path}")
     print(f"  background_description = {background_description}")
 
-    prompt = BACKGROUND_PROMPT_TEMPLATE.format(
-        background_description=background_description
-    )
+    prompt = BACKGROUND_PROMPT_TEMPLATE.format(background_description=background_description)
     try:
         output_path = call_image_edit_api(
             image_path=image_path,
@@ -119,8 +112,8 @@ TEXT2IMG_SUBMIT_URL = "https://qwenimaglh26-proxy.shaktistudio.shakticloud.ai/su
 TEXT2IMG_BASE_URL = "https://qwenimaglh26-proxy.shaktistudio.shakticloud.ai/task-result"
 TEXT2IMG_AUTH_TOKEN = (
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
-    "eyJ1dWlkIjoiYTJmN2I0NDMtMmU0Ny00OGVkLTkzZDQtMzM4MjZhNjk5NzBiIiwiZXhwIjoxNzczODMxNDQwLCJvcmdfdXVpZCI6ImRhYjYwNmIyLThhMmQtNGI2OC04MTBhLWUxMjFjNTdmMmU4MCJ9."
-    "BG0C2DhewdlCKCsYycWzZP8nkzqnmHRj9G1k7TLDwiQ"
+    "eyJ1dWlkIjoiYTJmN2I0NDMtMmU0Ny00OGVkLTkzZDQtMzM4MjZhNjk5NzBiIiwiZXhwIjoxNzc0NDQyNzA4LCJvcmdfdXVpZCI6ImRhYjYwNmIyLThhMmQtNGI2OC04MTBhLWUxMjFjNTdmMmU4MCJ9."
+    "DzC-wKoAKFINuVArJ9p6msu92UyJMEkT5-9E0qvXBDo"
 )
 TEXT2IMG_NAME = "qwen-image-clone-d3b50933-67b6-4ccc-89c3-10e45ab94174"
 
@@ -192,9 +185,7 @@ def text_to_image(prompt: str) -> dict:
 
         correlation_id = submit_data.get("correlation_id")
         if not correlation_id:
-            return _error_dict(
-                f"Missing correlation_id in submit response: {submit_data}"
-            )
+            return _error_dict(f"Missing correlation_id in submit response: {submit_data}")
 
         print("[text_to_image] Tracking request_id:", correlation_id)
         result = _poll_text2img_result(correlation_id, headers=headers)
@@ -260,7 +251,12 @@ def voice_clone(
 
     try:
         with open(voice_file_path, "rb") as f:
-            audio_b64 = base64.b64encode(f.read()).decode()
+            audio_bytes = f.read()
+            audio_b64 = base64.b64encode(audio_bytes).decode()
+
+        if not voice_id or voice_id.strip() == "custom-voice":
+            digest = hashlib.sha1(audio_bytes).hexdigest()[:12]
+            voice_id = f"custom-{digest}"
 
         headers = {
             "Authorization": f"Bearer {VOICECLONE_API_TOKEN}",

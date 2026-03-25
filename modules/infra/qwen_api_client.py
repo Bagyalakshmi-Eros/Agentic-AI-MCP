@@ -1,48 +1,41 @@
 """
 Hosted Qwen Image Edit API Client.
 
-Ported from `Bagya/api_client.py` but made package-import friendly and
-writes outputs into the project-level `data/outputs/` directory.
+Ported 1:1 from the previous implementation and kept behavior-identical.
 """
 
-import os
+from __future__ import annotations
+
+import base64
 import time
 import uuid
-import base64
 from io import BytesIO
-from pathlib import Path
 
 import requests
 from PIL import Image
 
-from eros_automation.config.settings import (
-    QWEN_EDIT_API_URL,
-    QWEN_EDIT_POLL_URL,
-    QWEN_EDIT_AUTH,
-    QWEN_EDIT_MODEL_NAME,
-    EDIT_NUM_STEPS,
+from modules.config import (
     EDIT_GUIDANCE_SCALE,
+    EDIT_HEIGHT,
+    EDIT_NUM_STEPS,
+    EDIT_OUTPUT_TYPE,
+    EDIT_POLL_INTERVAL,
+    EDIT_POLL_TIMEOUT,
     EDIT_TRUE_CFG_SCALE,
     EDIT_USE_FAST_MODE,
-    EDIT_HEIGHT,
     EDIT_WIDTH,
-    EDIT_OUTPUT_TYPE,
-    EDIT_POLL_TIMEOUT,
-    EDIT_POLL_INTERVAL,
+    QWEN_EDIT_API_URL,
+    QWEN_EDIT_AUTH,
+    QWEN_EDIT_MODEL_NAME,
+    QWEN_EDIT_POLL_URL,
 )
-
-
-def _project_root() -> Path:
-    # .../Eros Automation/src/eros_automation/services/qwen_api_client.py -> root is parents[3]
-    return Path(__file__).resolve().parents[3]
+from modules.paths import OUTPUT_DIR
 
 
 HEADERS = {
     "Content-Type": "application/json",
     "Authorization": f"Bearer {QWEN_EDIT_AUTH}",
 }
-
-OUTPUT_DIR = _project_root() / "data" / "outputs"
 
 
 def _ensure_output_dir() -> None:

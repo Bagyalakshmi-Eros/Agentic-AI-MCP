@@ -1,178 +1,37 @@
-"""
-MCP Agent (Real MCP Client + Qwen Reasoning).
-
-Ported from `Bagya/agent.py` with package imports.
-"""
+from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import os
-import shutil
-import tempfile
-from pathlib import Path
 from typing import Optional
-
-import torch
-from PIL import Image
-from transformers import Qwen2_5_VLForConditionalGeneration, AutoProcessor
 
 from mcp import ClientSession
 from mcp.client.sse import sse_client
 
-from eros_automation.config.settings import (
-    MCP_SERVER_URL,
-    REASONING_DTYPE,
-    REASONING_MODEL_ID,
-    SYSTEM_PROMPT,
-)
-from eros_automation.memory.store import long_term_memory, session_manager
+from modules.config import MCP_SERVER_URL, SYSTEM_PROMPT
+from modules.inference import get_reasoning_components, run_qwen_inference
+from modules.memory import long_term_memory, session_manager
+from modules.planner import max_iterations
+from modules.tools import AUDIO_TOOLS, IMAGE_TOOLS, mcp_tools_to_qwen_schema
 
 
-# Tools that require image_path (user upload or output from a previous tool)
-IMAGE_TOOLS = {"colorize_image", "make_grayscale", "change_background"}
-# Tools that require audio path (user upload or output from a previous tool)
-AUDIO_TOOLS = {"voice_clone", "voice_remix_rafi"}
+def _build_user_message(user_prompt: str, image_path: str, audio_path: str) -> dict:
+    """
+    Text-only orchestrator: provide attachment facts explicitly.
+    The MCP layer injects actual file paths into tool args at execution time.
+    """
+    has_image = bool(image_path)
+    has_audio = bool(audio_path)
 
-
-print(f"[Agent] Loading reasoning model: {REASONING_MODEL_ID} ...")
-
-_dtype_map = {
-    "bfloat16": torch.bfloat16,
-    "float16": torch.float16,
-    "float32": torch.float32,
-}
-_torch_dtype = _dtype_map.get(REASONING_DTYPE, torch.bfloat16)
-
-reasoning_model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-    REASONING_MODEL_ID,
-    torch_dtype=_torch_dtype,
-    device_map="auto",
-)
-reasoning_model.eval()
-
-reasoning_processor = AutoProcessor.from_pretrained(REASONING_MODEL_ID)
-
-print("[Agent] Reasoning model loaded ✅")
-
-
-def _image_to_base64_str(image_path: str) -> str:
-    with open(image_path, "rb") as f:
-        return base64.b64encode(f.read()).decode("utf-8")
-
-
-def _build_vision_message(role: str, text: str, image_path: Optional[str] = None) -> dict:
-    if image_path:
-        return {
-            "role": role,
-            "content": [
-                {"type": "image", "image": f"file://{os.path.abspath(image_path)}"},
-                {"type": "text", "text": text},
-            ],
-        }
-    return {"role": role, "content": text}
-
-
-def _mcp_tools_to_qwen_schema(mcp_tools: list) -> list:
-    qwen_tools = []
-    for tool in mcp_tools:
-        schema = tool.inputSchema if hasattr(tool, "inputSchema") else {}
-        qwen_tools.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": tool.name,
-                    "description": tool.description,
-                    "parameters": schema,
-                },
-            }
-        )
-    return qwen_tools
-
-
-def _run_qwen_inference(messages: list, tools: list) -> dict:
-    text_prompt = reasoning_processor.apply_chat_template(
-        messages,
-        tools=tools if tools else None,
-        tokenize=False,
-        add_generation_prompt=True,
+    context_block = (
+        "Attachments:\n"
+        f"- has_image: {str(has_image).lower()}\n"
+        f"- image_path: {os.path.abspath(image_path) if has_image else ''}\n"
+        f"- has_audio: {str(has_audio).lower()}\n"
+        f"- audio_path: {os.path.abspath(audio_path) if has_audio else ''}\n"
     )
-
-    inputs = reasoning_processor(
-        text=[text_prompt],
-        images=None,
-        return_tensors="pt",
-    ).to(reasoning_model.device)
-
-    with torch.no_grad():
-        output_ids = reasoning_model.generate(
-            **inputs,
-            max_new_tokens=512,
-            do_sample=False,
-        )
-
-    new_ids = output_ids[0][inputs["input_ids"].shape[1] :]
-    raw_response = reasoning_processor.decode(new_ids, skip_special_tokens=False)
-    return _parse_qwen_response(raw_response)
-
-
-def _parse_qwen_response(raw: str) -> dict:
-    raw_stripped = raw.strip()
-
-    if "<tool_call>" in raw_stripped:
-        tool_calls = []
-        import re
-
-        matches = re.findall(
-            r"<tool_call>\s*(.*?)\s*</tool_call>", raw_stripped, re.DOTALL
-        )
-        for match in matches:
-            try:
-                parsed = json.loads(match)
-                tool_calls.append(
-                    {
-                        "name": parsed.get("name", ""),
-                        "arguments": parsed.get("arguments", parsed.get("parameters", {})),
-                    }
-                )
-            except json.JSONDecodeError:
-                continue
-
-        if tool_calls:
-            text_only = re.sub(
-                r"<tool_call>.*?</tool_call>", "", raw_stripped, flags=re.DOTALL
-            )
-            text_only = text_only.replace("<|im_end|>", "").strip()
-            return {"type": "tool_calls", "text": text_only, "tool_calls": tool_calls}
-
-    # Fallback: tool_name("prompt")
-    import re
-
-    fallback_tool_calls = []
-    for tool_name, arg_name in (("text_to_image", "prompt"),):
-        pat = re.compile(
-            r"\b"
-            + re.escape(tool_name)
-            + r"\s*\(\s*[\"']((?:[^\"'\\]|\\.)*)[\"']\s*\)",
-            re.IGNORECASE,
-        )
-        for m in pat.finditer(raw_stripped):
-            arg_val = m.group(1).replace('\\"', '"').replace("\\\\", "\\")
-            fallback_tool_calls.append(
-                {"name": tool_name, "arguments": {arg_name: arg_val}}
-            )
-    if fallback_tool_calls:
-        clean = (
-            raw_stripped.replace("<|im_end|>", "")
-            .replace("<|endoftext|>", "")
-            .strip()
-        )
-        return {"type": "tool_calls", "text": "", "tool_calls": fallback_tool_calls}
-
-    clean = (
-        raw_stripped.replace("<|im_end|>", "").replace("<|endoftext|>", "").strip()
-    )
-    return {"type": "text", "text": clean, "tool_calls": []}
+    content = f"{user_prompt.strip()}\n\n{context_block}"
+    return {"role": "user", "content": content}
 
 
 async def _run_agent_loop(
@@ -193,7 +52,7 @@ async def _run_agent_loop(
 
             tools_response = await mcp_session.list_tools()
             mcp_tools = tools_response.tools
-            qwen_tools = _mcp_tools_to_qwen_schema(mcp_tools)
+            qwen_tools = mcp_tools_to_qwen_schema(mcp_tools)
 
             print(f"[Agent] Tools from MCP Server: {[t.name for t in mcp_tools]}")
 
@@ -204,7 +63,9 @@ async def _run_agent_loop(
 
             messages = [
                 {"role": "system", "content": system_content},
-                _build_vision_message("user", user_prompt, image_path),
+                _build_user_message(
+                    user_prompt, image_path=image_path, audio_path=audio_path
+                ),
             ]
 
             session_manager.add_message(
@@ -217,11 +78,10 @@ async def _run_agent_loop(
             current_image = image_path
             current_audio = audio_path
             final_text = ""
-            max_iterations = 5
 
-            for iteration in range(max_iterations):
+            for iteration in range(max_iterations()):
                 print(f"\n[Agent] Iteration {iteration + 1} — calling Qwen...")
-                response = _run_qwen_inference(messages, qwen_tools)
+                response = run_qwen_inference(messages, qwen_tools)
                 print(f"[Agent] Qwen response type: {response['type']}")
 
                 if response["type"] == "tool_calls":
@@ -319,6 +179,9 @@ class ErosAgent:
 
     def get_history(self, session_id: str) -> list:
         return session_manager.get_history(session_id)
+
+    def warmup(self) -> None:
+        get_reasoning_components()
 
     def process(
         self,

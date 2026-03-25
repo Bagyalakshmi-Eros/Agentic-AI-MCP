@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -8,22 +10,16 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
-from eros_automation.agent.eros_agent import ErosAgent
-from eros_automation.config.settings import WEB_HOST, WEB_PORT
-from eros_automation.memory.store import session_manager
-
-
-def _project_root() -> Path:
-    # .../Eros Automation/src/eros_automation/web/app.py -> root is parents[3]
-    return Path(__file__).resolve().parents[3]
+from modules.agent import ErosAgent
+from modules.config import WEB_HOST, WEB_PORT
+from modules.memory import session_manager
+from modules.paths import OUTPUT_DIR, UPLOAD_DIR
 
 
 BASE_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = _project_root()
 
-DATA_DIR = PROJECT_ROOT / "data"
-UPLOAD_DIR = DATA_DIR / "uploads"
-OUTPUT_DIR = DATA_DIR / "outputs"
+TEMPLATES_DIR = BASE_DIR / "web" / "templates"
+STATIC_DIR = BASE_DIR / "web" / "static"
 
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -32,12 +28,17 @@ app = FastAPI(title="Eros Automation UI")
 agent = ErosAgent()
 executor = ThreadPoolExecutor(max_workers=2)
 
-app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.on_event("startup")
+async def _startup_warmup() -> None:
+    agent.warmup()
 
 
 @app.get("/", response_class=HTMLResponse)
 async def index() -> str:
-    index_path = BASE_DIR / "templates" / "index.html"
+    index_path = TEMPLATES_DIR / "index.html"
     return index_path.read_text(encoding="utf-8")
 
 
@@ -119,7 +120,7 @@ async def serve_output(file: str):
 def main() -> None:
     import uvicorn
 
-    uvicorn.run("eros_automation.web.app:app", host=WEB_HOST, port=WEB_PORT, reload=False)
+    uvicorn.run("app:app", host=WEB_HOST, port=WEB_PORT, reload=False)
 
 
 if __name__ == "__main__":
