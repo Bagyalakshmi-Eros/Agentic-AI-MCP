@@ -12,7 +12,7 @@ from modules.config import MCP_SERVER_URL, SYSTEM_PROMPT
 from modules.inference import get_reasoning_components, run_qwen_inference
 from modules.memory import long_term_memory, session_manager
 from modules.planner import max_iterations
-from modules.tools import AUDIO_TOOLS, IMAGE_TOOLS, mcp_tools_to_qwen_schema
+from modules.tools import AUDIO_TOOLS, IMAGE_TOOLS, VIDEO_TOOLS, mcp_tools_to_qwen_schema
 
 
 def _build_user_message(user_prompt: str, image_path: str, audio_path: str) -> dict:
@@ -43,6 +43,7 @@ async def _run_agent_loop(
 ) -> dict:
     output_images = []
     output_audios = []
+    output_videos = []
     tools_called = []
 
     async with sse_client(MCP_SERVER_URL) as (read, write):
@@ -96,6 +97,8 @@ async def _run_agent_loop(
 
                         if tool_name in IMAGE_TOOLS and current_image:
                             tool_args["image_path"] = current_image
+                        if tool_name in VIDEO_TOOLS and current_image:
+                            tool_args["image_path"] = current_image
                         if tool_name in AUDIO_TOOLS:
                             if tool_name == "voice_clone" and current_audio:
                                 tool_args["voice_file_path"] = current_audio
@@ -131,6 +134,8 @@ async def _run_agent_loop(
                             if tool_name in AUDIO_TOOLS:
                                 current_audio = out_path
                                 output_audios.append(out_path)
+                            elif tool_name in VIDEO_TOOLS:
+                                output_videos.append(out_path)
                             else:
                                 current_image = out_path
                                 output_images.append(out_path)
@@ -164,10 +169,11 @@ async def _run_agent_loop(
         )
 
     return {
-        "success": bool(output_images or output_audios),
+        "success": bool(output_images or output_audios or output_videos),
         "response_text": final_text,
         "output_images": output_images,
         "output_audios": output_audios,
+        "output_videos": output_videos,
         "tools_called": tools_called,
         "session_id": session_id,
     }
@@ -211,6 +217,7 @@ class ErosAgent:
                 "response_text": f"❌ Agent error: {str(e)}",
                 "output_images": [],
                 "output_audios": [],
+                "output_videos": [],
                 "tools_called": [],
             }
 

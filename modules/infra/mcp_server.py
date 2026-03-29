@@ -9,9 +9,15 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import time
+import uuid
 from typing import Optional
+
+from dotenv import load_dotenv
+
+load_dotenv()
 
 import librosa
 import numpy as np
@@ -19,6 +25,7 @@ import parselmouth
 import requests
 import soundfile as sf
 import tritonclient.http as httpclient
+import jwt
 from tritonclient.http import InferInput, InferRequestedOutput
 
 from fastmcp import FastMCP
@@ -27,8 +34,18 @@ from modules.config import (
     BACKGROUND_PROMPT_TEMPLATE,
     COLORIZE_PROMPT,
     GRAYSCALE_PROMPT,
+    KLING_ACCESS_KEY,
+    KLING_API_BASE,
+    KLING_DEFAULT_DURATION,
+    KLING_DEFAULT_MODE,
+    KLING_DEFAULT_SOUND,
+    KLING_MODEL_NAME,
+    KLING_SECRET_KEY,
     MCP_SERVER_HOST,
     MCP_SERVER_PORT,
+    SHAKTI_AUTH_TOKEN,
+    TEXT2IMG_BASE_URL,
+    TEXT2IMG_MODEL_NAME,
 )
 from modules.infra.qwen_api_client import call_image_edit_api
 from modules.paths import OUTPUT_DIR
@@ -43,6 +60,12 @@ mcp = FastMCP(name="eros-image-editing-server")
 
 def _error_dict(message: str) -> dict:
     return {"success": False, "output_path": None, "error": message}
+
+
+def _ensure_file(path: str, label: str) -> Optional[dict]:
+    if not path or not os.path.isfile(path):
+        return _error_dict(f"{label} not found: {path}")
+    return None
 
 
 @mcp.tool()
@@ -108,14 +131,8 @@ def change_background(image_path: str, background_description: str) -> dict:
 
 # ── Tool 4: Text → Image (prompt-only) ────────────────────────────────────────
 
-TEXT2IMG_SUBMIT_URL = "https://qwenimaglh26-proxy.shaktistudio.shakticloud.ai/submit"
-TEXT2IMG_BASE_URL = "https://qwenimaglh26-proxy.shaktistudio.shakticloud.ai/task-result"
-TEXT2IMG_AUTH_TOKEN = (
-    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
-    "eyJ1dWlkIjoiYTJmN2I0NDMtMmU0Ny00OGVkLTkzZDQtMzM4MjZhNjk5NzBiIiwiZXhwIjoxNzc0NDQyNzA4LCJvcmdfdXVpZCI6ImRhYjYwNmIyLThhMmQtNGI2OC04MTBhLWUxMjFjNTdmMmU4MCJ9."
-    "DzC-wKoAKFINuVArJ9p6msu92UyJMEkT5-9E0qvXBDo"
-)
-TEXT2IMG_NAME = "qwen-image-clone-d3b50933-67b6-4ccc-89c3-10e45ab94174"
+TEXT2IMG_SUBMIT_URL = f"{TEXT2IMG_BASE_URL.rstrip('/')}/submit"
+TEXT2IMG_POLL_URL = f"{TEXT2IMG_BASE_URL.rstrip('/')}/task-result"
 
 
 def _poll_text2img_result(
@@ -124,7 +141,7 @@ def _poll_text2img_result(
     start = time.time()
     while True:
         resp = requests.get(
-            TEXT2IMG_BASE_URL,
+            TEXT2IMG_POLL_URL,
             headers=headers,
             params={"request_id": request_id},
             timeout=10,
@@ -156,7 +173,7 @@ def text_to_image(prompt: str) -> dict:
 
     headers = {
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {TEXT2IMG_AUTH_TOKEN}",
+        "Authorization": f"Bearer {SHAKTI_AUTH_TOKEN}",
     }
 
     input_data = {
@@ -171,7 +188,7 @@ def text_to_image(prompt: str) -> dict:
         "use_turbo": True,
         "output_type": "url",
     }
-    payload = {"name": TEXT2IMG_NAME, "input_data": input_data}
+    payload = {"name": TEXT2IMG_MODEL_NAME, "input_data": input_data}
 
     try:
         submit_resp = requests.post(
@@ -223,7 +240,155 @@ def text_to_image(prompt: str) -> dict:
         return _error_dict(str(e))
 
 
-# ── Tool 5: Voice Cloning TTS ─────────────────────────────────────────────────
+# ── Tool 5: Image → Video (Kling AI) ──────────────────────────────────────────
+
+
+def _encode_image(path: str) -> str:
+    with open(path, "rb") as f:
+        return base64.b64encode(f.read()).decode("utf-8")
+
+
+def _generate_kling_token(expire_seconds: int = 1800) -> str:
+    if not KLING_ACCESS_KEY or not KLING_SECRET_KEY:
+        raise RuntimeError(
+            "Kling credentials are missing. Set KLING_ACCESS_KEY and KLING_SECRET_KEY."
+        )
+    now = int(time.time())
+    payload = {
+        "iss": KLING_ACCESS_KEY,
+        "exp": now + expire_seconds,
+        "nbf": now - 5,
+    }
+    token = jwt.encode(payload, KLING_SECRET_KEY, algorithm="HS256")
+    return token if isinstance(token, str) else token.decode("utf-8")
+
+
+def _poll_kling_task(
+    token: str,
+    task_id: str,
+    poll_interval: int = 10,
+    max_wait: int = 600,
+) -> dict:
+    url = f"{KLING_API_BASE.rstrip('/')}/v1/videos/image2video/{task_id}"
+    headers = {"Authorization": f"Bearer {token}"}
+    elapsed = 0
+
+    while elapsed < max_wait:
+        time.sleep(poll_interval)
+        elapsed += poll_interval
+
+        if elapsed % 300 == 0:
+            token = _generate_kling_token()
+            headers["Authorization"] = f"Bearer {token}"
+
+        resp = requests.get(url, headers=headers, timeout=60)
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("code") != 0:
+            raise RuntimeError(f"Kling API error {data['code']}: {data.get('message')}")
+
+        status = data.get("data", {}).get("task_status")
+        print(f"[image_to_video] Status after {elapsed}s: {status}")
+        if status == "succeed":
+            return data["data"]
+        if status == "failed":
+            msg = data.get("data", {}).get("task_status_msg", "unknown reason")
+            raise RuntimeError(f"Kling task failed: {msg}")
+
+    raise TimeoutError(f"Kling task did not complete within {max_wait} seconds.")
+
+
+@mcp.tool()
+def image_to_video(
+    prompt: str,
+    image_path: str,
+    negative_prompt: str = "",
+    duration: str = KLING_DEFAULT_DURATION,
+    mode: str = KLING_DEFAULT_MODE,
+    sound: str = KLING_DEFAULT_SOUND,
+) -> dict:
+    """Create a video from an input image using Kling AI."""
+    print("\n[MCP Tool] image_to_video called")
+    print(f"  image_path       = {image_path}")
+    print(f"  prompt           = {prompt!r}")
+    print(f"  duration         = {duration}")
+    print(f"  mode             = {mode}")
+    print(f"  sound            = {sound}")
+
+    file_error = _ensure_file(image_path, "Image")
+    if file_error:
+        return file_error
+    if not prompt.strip():
+        return _error_dict("Prompt is required for image-to-video generation.")
+
+    try:
+        token = _generate_kling_token()
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model_name": KLING_MODEL_NAME,
+            "image": _encode_image(image_path),
+            "prompt": prompt,
+            "negative_prompt": negative_prompt,
+            "duration": str(duration),
+            "mode": mode,
+            "sound": sound,
+            "callback_url": "",
+            "external_task_id": "",
+        }
+
+        submit_resp = requests.post(
+            f"{KLING_API_BASE.rstrip('/')}/v1/videos/image2video",
+            headers=headers,
+            json=payload,
+            timeout=120,
+        )
+        submit_resp.raise_for_status()
+        submit_data = submit_resp.json()
+        if submit_data.get("code") != 0:
+            raise RuntimeError(
+                f"Kling API error {submit_data['code']}: {submit_data.get('message')}"
+            )
+
+        task_id = submit_data.get("data", {}).get("task_id")
+        if not task_id:
+            return _error_dict(f"Missing task_id in Kling response: {submit_data}")
+
+        print(f"[image_to_video] Submitted task_id: {task_id}")
+        result = _poll_kling_task(token, task_id)
+
+        videos = result.get("task_result", {}).get("videos", [])
+        if not videos:
+            return _error_dict("Kling task succeeded but returned no video URLs.")
+
+        first_video = videos[0]
+        video_url = first_video.get("url")
+        if not video_url:
+            return _error_dict(f"Missing video URL in Kling result: {result}")
+
+        resp_video = requests.get(video_url, timeout=300)
+        resp_video.raise_for_status()
+
+        _ensure_output_dir()
+        out_path = OUTPUT_DIR / f"image2video_{int(time.time())}.mp4"
+        out_path.write_bytes(resp_video.content)
+
+        return {
+            "success": True,
+            "output_path": str(out_path.resolve()),
+            "task_id": task_id,
+            "video_url": video_url,
+            "duration": first_video.get("duration"),
+            "error": None,
+        }
+    except Exception as e:
+        print(f"  [ERROR] image_to_video failed: {e}")
+        return _error_dict(str(e))
+
+
+# ── Tool 6: Voice Cloning TTS ─────────────────────────────────────────────────
 
 VOICECLONE_API_BASE_URL = "https://http.gp3leworva.shaktistudio.shakticloud.ai"
 VOICECLONE_API_TOKEN = (
@@ -450,12 +615,134 @@ def voice_remix_rafi(input_audio_path: str) -> dict:
         return _error_dict(str(e))
 
 
+# ── Tool 7: Face Swap — Detect ─────────────────────────────────────────────────
+
+
+@mcp.tool()
+def face_swap_detect(source_image_path: str, target_image_path: str) -> dict:
+    """Detect faces in source and target images. Returns face counts and
+    preview crop paths so the caller can build index-based mappings."""
+    print("\n[MCP Tool] face_swap_detect called")
+    print(f"  source = {source_image_path}")
+    print(f"  target = {target_image_path}")
+
+    try:
+        import cv2
+
+        from modules.face_swap.triton_face_swap import (
+            TritonFaceSwapClient,
+            save_face_previews,
+        )
+
+        for label, p in [("Source", source_image_path), ("Target", target_image_path)]:
+            if not os.path.isfile(p):
+                return _error_dict(f"{label} image not found: {p}")
+
+        src_img = cv2.imread(source_image_path)
+        tgt_img = cv2.imread(target_image_path)
+        if src_img is None:
+            return _error_dict(f"Could not read source image: {source_image_path}")
+        if tgt_img is None:
+            return _error_dict(f"Could not read target image: {target_image_path}")
+
+        client = TritonFaceSwapClient()
+        _, src_kpss = client.detect_faces(src_img)
+        _, tgt_kpss = client.detect_faces(tgt_img)
+
+        if len(src_kpss) == 0:
+            return _error_dict("No face detected in source image.")
+        if len(tgt_kpss) == 0:
+            return _error_dict("No face detected in target image.")
+
+        _ensure_output_dir()
+        session_tag = uuid.uuid4().hex[:8]
+        preview_dir = OUTPUT_DIR / f"faceswap_{session_tag}"
+        preview_dir.mkdir(parents=True, exist_ok=True)
+
+        src_previews = save_face_previews(
+            src_img, src_kpss, output_dir=preview_dir, prefix="src"
+        )
+        tgt_previews = save_face_previews(
+            tgt_img, tgt_kpss, output_dir=preview_dir, prefix="tgt"
+        )
+
+        return {
+            "success": True,
+            "source_faces": int(len(src_kpss)),
+            "target_faces": int(len(tgt_kpss)),
+            "source_previews": src_previews,
+            "target_previews": tgt_previews,
+            "preview_dir": str(preview_dir.resolve()),
+            "error": None,
+        }
+    except Exception as e:
+        print(f"  [ERROR] face_swap_detect failed: {e}")
+        return _error_dict(str(e))
+
+
+# ── Tool 8: Face Swap — Execute ────────────────────────────────────────────────
+
+
+@mcp.tool()
+def face_swap_execute(
+    source_image_path: str,
+    target_image_path: str,
+    mappings: str,
+    use_gfpgan: bool = True,
+    enhancer_blend: float = 0.5,
+) -> dict:
+    """Execute face swap using index mappings.
+
+    *mappings* is a JSON object whose keys are **target** face indices and
+    whose values are **source** face indices, e.g. ``{"0": 1, "2": 0}``.
+    """
+    print("\n[MCP Tool] face_swap_execute called")
+    print(f"  source   = {source_image_path}")
+    print(f"  target   = {target_image_path}")
+    print(f"  mappings = {mappings}")
+
+    try:
+        mappings_dict = {int(k): int(v) for k, v in json.loads(mappings).items()}
+    except Exception:
+        return _error_dict(
+            'Invalid mappings format. Expected JSON like {"0": 1, "2": 0}.'
+        )
+
+    if not mappings_dict:
+        return _error_dict("Mappings must contain at least one entry.")
+
+    try:
+        from modules.face_swap.triton_face_swap import swap_images
+
+        _ensure_output_dir()
+        result = swap_images(
+            source_image_path=source_image_path,
+            target_image_path=target_image_path,
+            base_output_dir=OUTPUT_DIR,
+            mappings=mappings_dict,
+            use_gfpgan=use_gfpgan,
+            enhancer_blend=enhancer_blend,
+        )
+        return {
+            "success": True,
+            "output_path": result["output_path"],
+            "source_faces": result["source_faces"],
+            "target_faces": result["target_faces"],
+            "mappings_applied": result["mappings"],
+            "error": None,
+        }
+    except Exception as e:
+        print(f"  [ERROR] face_swap_execute failed: {e}")
+        return _error_dict(str(e))
+
+
 def main() -> None:
     print(f"\n{'='*55}")
     print("  EROS Innovation — MCP Server")
     print(
         "  Tools : colorize_image, make_grayscale, change_background, "
-        "text_to_image, voice_clone, voice_remix_rafi"
+        "text_to_image, image_to_video, voice_clone, voice_remix_rafi, "
+        "face_swap_detect, face_swap_execute"
     )
     print(f"  URL   : http://{MCP_SERVER_HOST}:{MCP_SERVER_PORT}/sse")
     print(f"{'='*55}\n")

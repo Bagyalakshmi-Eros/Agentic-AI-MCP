@@ -15,6 +15,8 @@ import requests
 from PIL import Image
 
 from modules.config import (
+    COLORIZE_BASE_URL,
+    COLORIZE_MODEL_NAME,
     EDIT_GUIDANCE_SCALE,
     EDIT_HEIGHT,
     EDIT_NUM_STEPS,
@@ -24,18 +26,34 @@ from modules.config import (
     EDIT_TRUE_CFG_SCALE,
     EDIT_USE_FAST_MODE,
     EDIT_WIDTH,
-    QWEN_EDIT_API_URL,
-    QWEN_EDIT_AUTH,
-    QWEN_EDIT_MODEL_NAME,
-    QWEN_EDIT_POLL_URL,
+    SCENE_SWAP_BASE_URL,
+    SCENE_SWAP_MODEL_NAME,
+    SHAKTI_AUTH_TOKEN,
 )
 from modules.paths import OUTPUT_DIR
 
 
 HEADERS = {
     "Content-Type": "application/json",
-    "Authorization": f"Bearer {QWEN_EDIT_AUTH}",
+    "Authorization": f"Bearer {SHAKTI_AUTH_TOKEN}",
 }
+
+
+def _resolve_edit_endpoints(operation: str) -> tuple[str, str, str]:
+    """
+    Resolve (submit_url, poll_url, model_name) for an image-edit style operation.
+
+    - colorize + grayscale run on the Colorize endpoint/model.
+    - background change runs on the Scene Swap endpoint/model.
+    """
+    op = (operation or "").strip().lower()
+    if op in ("colorize", "grayscale"):
+        base = COLORIZE_BASE_URL.rstrip("/")
+        return f"{base}/submit", f"{base}/task-result", COLORIZE_MODEL_NAME
+    if op in ("background", "scene_swap", "scene-swap", "background_change"):
+        base = SCENE_SWAP_BASE_URL.rstrip("/")
+        return f"{base}/submit", f"{base}/task-result", SCENE_SWAP_MODEL_NAME
+    raise ValueError(f"Unknown image edit operation: {operation!r}")
 
 
 def _ensure_output_dir() -> None:
@@ -69,12 +87,12 @@ def _save_output_image(url_or_b64: str, operation: str) -> str:
     return str(output_path.resolve())
 
 
-def _poll_result(correlation_id: str) -> dict:
+def _poll_result(poll_url: str, correlation_id: str) -> dict:
     """Poll task result until SUCCESS or timeout."""
     start = time.time()
     while True:
         response = requests.get(
-            QWEN_EDIT_POLL_URL,
+            poll_url,
             headers=HEADERS,
             params={"request_id": correlation_id},
             timeout=10,
@@ -96,7 +114,7 @@ def _poll_result(correlation_id: str) -> dict:
         time.sleep(EDIT_POLL_INTERVAL)
 
 
-def call_image_edit_api(image_path: str, prompt: str, operation: str = "edit") -> str:
+def call_image_edit_api(image_path: str, prompt: str, operation: str = "colorize") -> str:
     """
     Call the hosted Qwen image editing API and save the first image to disk.
 
@@ -109,8 +127,10 @@ def call_image_edit_api(image_path: str, prompt: str, operation: str = "edit") -
     image_b64 = image_to_base64(image_path)
     request_id = str(uuid.uuid4())
 
+    submit_url, poll_url, model_name = _resolve_edit_endpoints(operation)
+
     payload = {
-        "name": QWEN_EDIT_MODEL_NAME,
+        "name": model_name,
         "input_data": {
             "prompt": prompt,
             "images": image_b64,
@@ -130,7 +150,7 @@ def call_image_edit_api(image_path: str, prompt: str, operation: str = "edit") -
 
     try:
         submit_resp = requests.post(
-            QWEN_EDIT_API_URL,
+            submit_url,
             headers=HEADERS,
             json=payload,
             timeout=30,
@@ -138,7 +158,7 @@ def call_image_edit_api(image_path: str, prompt: str, operation: str = "edit") -
         submit_resp.raise_for_status()
     except requests.exceptions.ConnectionError as e:
         raise ConnectionError(
-            f"Cannot reach Qwen Edit API at {QWEN_EDIT_API_URL}. "
+            f"Cannot reach image API at {submit_url}. "
             "Check your internet connection or API URL."
         ) from e
 
@@ -148,7 +168,7 @@ def call_image_edit_api(image_path: str, prompt: str, operation: str = "edit") -
     if not correlation_id:
         raise RuntimeError(f"No correlation_id in submit response: {submit_data}")
 
-    result = _poll_result(correlation_id)
+    result = _poll_result(poll_url, correlation_id)
 
     output = (
         result.get("output")

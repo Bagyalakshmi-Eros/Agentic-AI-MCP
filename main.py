@@ -27,6 +27,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print("\nOutput audios:")
         for p in result["output_audios"]:
             print("-", p)
+    if result.get("output_videos"):
+        print("\nOutput videos:")
+        for p in result["output_videos"]:
+            print("-", p)
     return 0
 
 

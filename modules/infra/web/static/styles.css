@@ -571,6 +571,20 @@ a {
   background: rgba(15,23,42,0.6);
 }
 
+.result-video {
+  margin-top: 10px;
+  border-radius: var(--radius);
+  overflow: hidden;
+  border: 1px solid rgba(51,65,85,0.9);
+  max-width: 520px;
+}
+
+.result-video video {
+  width: 100%;
+  display: block;
+  background: rgba(15,23,42,0.6);
+}
+
 .dl-btn {
   display: flex;
   align-items: center;
@@ -750,6 +764,217 @@ a {
 * {
   scrollbar-width: thin;
   scrollbar-color: rgba(31,41,55,0.9) transparent;
+}
+
+/* ── FACE SWAP UI ─────────────────────────────────────── */
+
+.chip-face-swap {
+  border-color: rgba(99,102,241,0.5);
+}
+.chip-face-swap:hover {
+  border-color: #818cf8;
+}
+
+.fs-start-panel {
+  padding: 4px 0;
+}
+.fs-start-panel h3 {
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 700;
+  margin-bottom: 8px;
+  color: var(--accent2);
+}
+.fs-start-panel ol {
+  padding-left: 18px;
+  margin: 6px 0 10px;
+  color: var(--text-sub);
+  font-size: 13.5px;
+  line-height: 1.8;
+}
+.fs-start-panel .fs-hint {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 6px;
+}
+
+.fs-panel {
+  padding: 2px 0;
+}
+.fs-panel-header {
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 700;
+  margin-bottom: 12px;
+  color: var(--accent2);
+}
+
+.fs-preview-section {
+  margin-bottom: 14px;
+}
+.fs-preview-label {
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  margin-bottom: 8px;
+}
+.fs-preview-row {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.fs-preview-card {
+  position: relative;
+  width: 80px;
+  height: 80px;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 2px solid var(--border2);
+  transition: border-color 0.15s;
+  flex-shrink: 0;
+}
+.fs-preview-card:hover {
+  border-color: var(--accent);
+}
+.fs-preview-card img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.fs-index-badge {
+  position: absolute;
+  bottom: 4px;
+  right: 4px;
+  min-width: 20px;
+  height: 20px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  box-shadow: 0 1px 6px rgba(0,0,0,0.4);
+}
+
+.fs-instructions {
+  background: rgba(15,23,42,0.6);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  margin-top: 10px;
+}
+.fs-instructions-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 8px;
+}
+.fs-instructions ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.fs-instructions li {
+  font-size: 13px;
+  color: var(--text-sub);
+  line-height: 1.8;
+  padding-left: 14px;
+  position: relative;
+}
+.fs-instructions li::before {
+  content: '\2022';
+  color: var(--accent);
+  position: absolute;
+  left: 0;
+}
+.fs-instructions code {
+  background: rgba(99,102,241,0.12);
+  color: #c7d2fe;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-family: 'DM Mono', 'Fira Code', monospace;
+}
+
+.fs-mappings {
+  margin-top: 10px;
+  min-height: 24px;
+}
+.fs-mapping-empty {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-style: italic;
+}
+.fs-mapping-header {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  margin-bottom: 4px;
+}
+.fs-mapping-row {
+  font-size: 13px;
+  color: var(--text-sub);
+  padding: 3px 0;
+}
+
+.fs-confirm-panel {
+  padding: 4px 0;
+}
+.fs-confirm-panel p {
+  font-size: 14px;
+  color: var(--text-sub);
+  line-height: 1.65;
+  margin-top: 12px;
+}
+.fs-confirm-faces {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.fs-confirm-face {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+.fs-confirm-face img {
+  width: 80px;
+  height: 80px;
+  object-fit: cover;
+  border-radius: 10px;
+  border: 2px solid var(--border2);
+}
+.fs-confirm-face span {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.fs-confirm-arrow {
+  font-size: 24px;
+  color: var(--accent);
+  font-weight: 700;
+  line-height: 1;
+  margin-bottom: 20px;
+}
+
+.fs-loading {
+  color: var(--text-sub);
+  font-size: 14px;
+}
+.fs-error {
+  color: #f87171;
+  font-size: 14px;
 }
 
 /* ── RESPONSIVE ───────────────────────────────────────── */

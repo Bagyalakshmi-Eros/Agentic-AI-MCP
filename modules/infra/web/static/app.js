@@ -5,6 +5,57 @@ const state = {
   sessionId: null,
 };
 
+const faceSwap = {
+  active: false,
+  step: null,        // 'awaiting_images' | 'mapping' | 'confirming'
+  sourcePath: '',
+  targetPath: '',
+  sourceCount: 0,
+  targetCount: 0,
+  sourcePreviews: [],
+  targetPreviews: [],
+  mappings: {},
+  pendingMapping: null, // { src: <number>, tgt: <number> } while awaiting yes/no
+};
+
+function indexToLetter(i) {
+  return String.fromCharCode(65 + i);
+}
+
+function letterToIndex(letter) {
+  return letter.toUpperCase().charCodeAt(0) - 65;
+}
+
+function isFaceSwapIntent(text) {
+  var lower = (text || '').toLowerCase().trim();
+  return /\bface\s*swap\b/.test(lower)
+    || /\bswap\s*face/.test(lower)
+    || /\bfaceswap\b/.test(lower)
+    || /\bface\s+swapping\b/.test(lower)
+    || /\bswap\s+my\s+face/.test(lower)
+    || /\bput\s+my\s+face/.test(lower)
+    || /\breplace\s+face/.test(lower);
+}
+
+function parseMappingInput(text) {
+  var t = text.trim();
+  var m;
+
+  m = t.match(/(?:source\s+)?([A-Za-z])\s*(?:to|→|➜|->|=>|–|—)\s*(?:target\s+)?([A-Za-z])/i);
+  if (m) return { src: letterToIndex(m[1]), tgt: letterToIndex(m[2]) };
+
+  m = t.match(/^([A-Za-z])\s+([A-Za-z])$/i);
+  if (m) return { src: letterToIndex(m[1]), tgt: letterToIndex(m[2]) };
+
+  m = t.match(/^add\s+([A-Za-z])\s+([A-Za-z])$/i);
+  if (m) return { src: letterToIndex(m[1]), tgt: letterToIndex(m[2]) };
+
+  m = t.match(/^add\s+(\d+)\s+(\d+)$/);
+  if (m) return { src: parseInt(m[1], 10), tgt: parseInt(m[2], 10) };
+
+  return null;
+}
+
 function autoResize(el) {
   el.style.height = 'auto';
   el.style.height = Math.min(el.scrollHeight, 180) + 'px';
@@ -115,6 +166,17 @@ function addMessage(role, content, extras = {}) {
       </div>`;
     contentEl.appendChild(audioWrap);
   }
+  if (extras.resultVideo) {
+    const videoWrap = document.createElement('div');
+    videoWrap.className = 'result-video';
+    videoWrap.innerHTML = `
+      <video controls preload="metadata" src="${extras.resultVideo}"></video>
+      <div class="result-image-footer">
+        <span>Output</span>
+        <a class="dl-btn" href="${extras.resultVideo}" download target="_blank" rel="noopener">Download</a>
+      </div>`;
+    contentEl.appendChild(videoWrap);
+  }
 
   const bubbleEl = document.createElement('div');
   bubbleEl.className = 'msg-bubble';
@@ -137,7 +199,42 @@ function scrollBottom() {
 async function sendMessage() {
   const input = document.getElementById('chat-input');
   const text = input.value.trim();
+
+  if (faceSwap.active) {
+    if (faceSwap.step === 'awaiting_images') {
+      const imgs = state.files.filter(f => f.type.startsWith('image/'));
+      if (imgs.length < 2) {
+        if (imgs.length === 0 && !text) return;
+        addMessage('user', text || '(file uploaded)');
+        addMessage('bot', 'Please upload <b>2 images</b> together &mdash; the <b>source</b> (face to use) and the <b>target</b> (image to swap into).');
+        input.value = '';
+        input.style.height = 'auto';
+        return;
+      }
+      input.value = '';
+      input.style.height = 'auto';
+      await faceSwapDetect();
+      return;
+    }
+    if ((faceSwap.step === 'mapping' || faceSwap.step === 'confirming') && text) {
+      input.value = '';
+      input.style.height = 'auto';
+      document.getElementById('send-btn').disabled = true;
+      handleFaceSwapCommand(text);
+      return;
+    }
+  }
+
   if (!text && state.files.length === 0) return;
+
+  if (!faceSwap.active && isFaceSwapIntent(text)) {
+    input.value = '';
+    input.style.height = 'auto';
+    document.getElementById('send-btn').disabled = true;
+    addMessage('user', text);
+    startFaceSwap();
+    return;
+  }
 
   addMessage('user', text || '(file uploaded)');
 
@@ -161,17 +258,323 @@ async function sendMessage() {
       return;
     }
     state.sessionId = data.session_id || state.sessionId;
+    if (data.face_swap_start) {
+      startFaceSwap(data.response_text);
+      return;
+    }
     const firstImage = data.output_images && data.output_images[0];
     const firstAudio = data.output_audios && data.output_audios[0];
+    const firstVideo = data.output_videos && data.output_videos[0];
     const extras = {};
     if (firstImage) extras.resultImage = firstImage;
     if (firstAudio) extras.resultAudio = firstAudio;
+    if (firstVideo) extras.resultVideo = firstVideo;
     addMessage('bot', data.response_text || 'Done.', extras);
   } catch (err) {
     addMessage('bot', 'Error: ' + (err.message || 'Network error'));
   } finally {
     document.getElementById('send-btn').disabled = false;
   }
+}
+
+// ── Face Swap interactive flow ────────────────────────────────────────────────
+
+function startFaceSwap(customMessage) {
+  faceSwap.active = true;
+  faceSwap.step = 'awaiting_images';
+  faceSwap.mappings = {};
+  faceSwap.pendingMapping = null;
+  showChat();
+  addMessage('bot',
+    customMessage || (
+      '<div class="fs-start-panel">' +
+      '<h3>Face Swap</h3>' +
+      '<p>Please upload your <b>source image</b> and <b>target image</b>.</p>' +
+      '<ol>' +
+      '<li><b>Source image</b> &mdash; the face you want to use</li>' +
+      '<li><b>Target image</b> &mdash; the image where you want to place that face</li>' +
+      '</ol>' +
+      '<p class="fs-hint">Select both files at once, then click Send.</p>' +
+      '</div>'
+    )
+  );
+}
+
+function buildPreviewGrid(label, urls) {
+  var html = '<div class="fs-preview-section"><div class="fs-preview-label">' + label + '</div><div class="fs-preview-row">';
+  urls.forEach(function(url, i) {
+    var letter = indexToLetter(i);
+    html += '<div class="fs-preview-card"><img src="' + url + '" alt="' + label + ' ' + letter + '" /><span class="fs-index-badge">' + letter + '</span></div>';
+  });
+  html += '</div></div>';
+  return html;
+}
+
+function buildFaceSwapPanel(data) {
+  var html = '<div class="fs-panel">';
+  html += '<div class="fs-panel-header">Faces Detected</div>';
+  html += buildPreviewGrid('Source Faces', data.source_preview_urls);
+  html += buildPreviewGrid('Target Faces', data.target_preview_urls);
+  html += '<div class="fs-instructions">' +
+    '<div class="fs-instructions-title">Which face do you want to swap?</div>' +
+    '<p style="color:var(--text-sub);font-size:13px;margin-bottom:8px;">Tell me the mapping using letters:</p>' +
+    '<ul>' +
+    '<li><code>Source A to Target B</code></li>' +
+    '<li><code>A to B</code> (shorthand)</li>' +
+    '<li><code>A B</code></li>' +
+    '<li><code>A -&gt; B</code></li>' +
+    '</ul>' +
+    '<p style="color:var(--text-muted);font-size:12px;margin-top:8px;">Other commands: <code>remove B</code>, <code>list</code>, <code>swap</code>, <code>cancel</code></p>' +
+    '</div>';
+  html += '<div id="fs-mappings" class="fs-mappings"><div class="fs-mapping-empty">No mappings yet</div></div>';
+  html += '</div>';
+  return html;
+}
+
+async function faceSwapDetect() {
+  const imageFiles = state.files.filter(function(f) { return f.type.startsWith('image/'); });
+  addMessage('user', 'Uploaded source and target images for face swap');
+  document.getElementById('file-strip').innerHTML = '';
+  const sentFiles = imageFiles.slice(0, 2);
+  state.files = [];
+  document.getElementById('send-btn').disabled = true;
+
+  var ref = addMessage('bot', '<div class="fs-loading">Detecting faces in both images&hellip;</div>');
+
+  var formData = new FormData();
+  formData.append('source', sentFiles[0]);
+  formData.append('target', sentFiles[1]);
+
+  try {
+    var res = await fetch('/api/face-swap/detect', { method: 'POST', body: formData });
+    var data = await res.json();
+    if (!res.ok || !data.success) {
+      ref.bubbleEl.innerHTML = '<span class="fs-error">' + (data.error || 'Face detection failed') + '</span>';
+      faceSwap.active = false;
+      faceSwap.step = null;
+      return;
+    }
+    faceSwap.sourcePath = data.source_path;
+    faceSwap.targetPath = data.target_path;
+    faceSwap.sourceCount = data.source_faces;
+    faceSwap.targetCount = data.target_faces;
+    faceSwap.sourcePreviews = data.source_preview_urls;
+    faceSwap.targetPreviews = data.target_preview_urls;
+    faceSwap.step = 'mapping';
+    faceSwap.mappings = {};
+    ref.bubbleEl.innerHTML = buildFaceSwapPanel(data);
+    scrollBottom();
+  } catch (err) {
+    ref.bubbleEl.innerHTML = '<span class="fs-error">Error: ' + err.message + '</span>';
+    faceSwap.active = false;
+    faceSwap.step = null;
+  } finally {
+    document.getElementById('send-btn').disabled = false;
+  }
+}
+
+function renderFsMappings() {
+  var el = document.getElementById('fs-mappings');
+  if (!el) return;
+  var entries = Object.entries(faceSwap.mappings);
+  if (entries.length === 0) {
+    el.innerHTML = '<div class="fs-mapping-empty">No mappings yet</div>';
+    return;
+  }
+  entries.sort(function(a, b) { return parseInt(a[0]) - parseInt(b[0]); });
+  var html = '<div class="fs-mapping-header">Current Mappings</div>';
+  entries.forEach(function(pair) {
+    html += '<div class="fs-mapping-row">Source Face <b>' + indexToLetter(parseInt(pair[1])) + '</b> &rarr; Target Face <b>' + indexToLetter(parseInt(pair[0])) + '</b></div>';
+  });
+  el.innerHTML = html;
+}
+
+function buildConfirmPanel(srcIdx, tgtIdx) {
+  var srcLetter = indexToLetter(srcIdx);
+  var tgtLetter = indexToLetter(tgtIdx);
+  var srcUrl = faceSwap.sourcePreviews[srcIdx] || '';
+  var tgtUrl = faceSwap.targetPreviews[tgtIdx] || '';
+  return '<div class="fs-confirm-panel">' +
+    '<div class="fs-confirm-faces">' +
+    '<div class="fs-confirm-face"><img src="' + srcUrl + '" alt="Source ' + srcLetter + '" /><span>Source ' + srcLetter + '</span></div>' +
+    '<div class="fs-confirm-arrow">&rarr;</div>' +
+    '<div class="fs-confirm-face"><img src="' + tgtUrl + '" alt="Target ' + tgtLetter + '" /><span>Target ' + tgtLetter + '</span></div>' +
+    '</div>' +
+    '<p>You want to swap Source Face <b>' + srcLetter + '</b> onto Target Face <b>' + tgtLetter + '</b> &mdash; is this correct? <b>(yes/no)</b></p>' +
+    '</div>';
+}
+
+function handleFaceSwapCommand(text) {
+  var trimmed = text.trim();
+  var lower = trimmed.toLowerCase();
+
+  addMessage('user', trimmed);
+
+  if (faceSwap.step === 'confirming') {
+    if (lower === 'yes' || lower === 'y') {
+      var pm = faceSwap.pendingMapping;
+      var replaced = pm.tgt in faceSwap.mappings;
+      faceSwap.mappings[pm.tgt] = pm.src;
+      var sl = indexToLetter(pm.src);
+      var tl = indexToLetter(pm.tgt);
+      addMessage('bot',
+        (replaced ? 'Updated' : 'Saved') + ': Source Face <b>' + sl + '</b> &rarr; Target Face <b>' + tl + '</b>' +
+        '<br><br>Add another mapping, or type <code>swap</code> to execute.'
+      );
+      renderFsMappings();
+      faceSwap.step = 'mapping';
+      faceSwap.pendingMapping = null;
+    } else if (lower === 'no' || lower === 'n') {
+      addMessage('bot', 'Mapping discarded. Enter a new mapping or type <code>swap</code> to execute.');
+      faceSwap.step = 'mapping';
+      faceSwap.pendingMapping = null;
+    } else {
+      addMessage('bot', 'Please type <b>yes</b> or <b>no</b> to confirm the mapping.');
+    }
+    document.getElementById('send-btn').disabled = false;
+    return;
+  }
+
+  var cmd = lower.split(/\s+/)[0];
+
+  if (cmd === 'swap' || cmd === 'run' || cmd === 'go') {
+    executeFaceSwap();
+    return;
+  }
+  if (cmd === 'cancel' || cmd === 'quit' || cmd === 'exit') {
+    cancelFaceSwap();
+    document.getElementById('send-btn').disabled = false;
+    return;
+  }
+  if (cmd === 'list') {
+    var ents = Object.entries(faceSwap.mappings);
+    if (ents.length === 0) {
+      addMessage('bot', 'No mappings set yet. Enter a mapping like <code>A to B</code>.');
+    } else {
+      var msg = '<b>' + ents.length + ' mapping(s):</b><br>';
+      ents.sort(function(a, b) { return parseInt(a[0]) - parseInt(b[0]); });
+      ents.forEach(function(p) {
+        msg += 'Source Face <b>' + indexToLetter(parseInt(p[1])) + '</b> &rarr; Target Face <b>' + indexToLetter(parseInt(p[0])) + '</b><br>';
+      });
+      addMessage('bot', msg);
+    }
+    document.getElementById('send-btn').disabled = false;
+    return;
+  }
+  if (cmd === 'remove') {
+    var parts = trimmed.split(/\s+/);
+    if (parts.length !== 2) {
+      addMessage('bot', 'Usage: <code>remove &lt;target_letter&gt;</code> &mdash; e.g. <code>remove B</code>');
+      document.getElementById('send-btn').disabled = false;
+      return;
+    }
+    var rLetter = parts[1].toUpperCase();
+    var ri = letterToIndex(rLetter);
+    if (/^\d+$/.test(parts[1])) ri = parseInt(parts[1], 10);
+    if (!(ri in faceSwap.mappings)) {
+      addMessage('bot', 'No mapping for Target Face <b>' + (isNaN(letterToIndex(rLetter)) ? parts[1] : rLetter) + '</b>.');
+      document.getElementById('send-btn').disabled = false;
+      return;
+    }
+    delete faceSwap.mappings[ri];
+    addMessage('bot', 'Removed mapping for Target Face <b>' + indexToLetter(ri) + '</b>.');
+    renderFsMappings();
+    document.getElementById('send-btn').disabled = false;
+    return;
+  }
+  if (cmd === 'help') {
+    addMessage('bot',
+      '<div class="fs-instructions">' +
+      '<div class="fs-instructions-title">Commands</div>' +
+      '<ul>' +
+      '<li><code>Source A to Target B</code> or <code>A to B</code> &mdash; map a face</li>' +
+      '<li><code>remove B</code> &mdash; remove mapping for target face</li>' +
+      '<li><code>list</code> &mdash; show current mappings</li>' +
+      '<li><code>swap</code> &mdash; execute the face swap</li>' +
+      '<li><code>cancel</code> &mdash; exit face swap mode</li>' +
+      '</ul></div>'
+    );
+    document.getElementById('send-btn').disabled = false;
+    return;
+  }
+
+  var mapping = parseMappingInput(trimmed);
+  if (mapping) {
+    if (mapping.src < 0 || mapping.src >= faceSwap.sourceCount) {
+      addMessage('bot', 'Source face must be between <b>A</b> and <b>' + indexToLetter(faceSwap.sourceCount - 1) + '</b>.');
+      document.getElementById('send-btn').disabled = false;
+      return;
+    }
+    if (mapping.tgt < 0 || mapping.tgt >= faceSwap.targetCount) {
+      addMessage('bot', 'Target face must be between <b>A</b> and <b>' + indexToLetter(faceSwap.targetCount - 1) + '</b>.');
+      document.getElementById('send-btn').disabled = false;
+      return;
+    }
+    faceSwap.pendingMapping = mapping;
+    faceSwap.step = 'confirming';
+    addMessage('bot', buildConfirmPanel(mapping.src, mapping.tgt));
+    document.getElementById('send-btn').disabled = false;
+    return;
+  }
+
+  addMessage('bot',
+    'I didn\'t understand that. Try something like <code>A to B</code> or type <code>help</code> for commands.'
+  );
+  document.getElementById('send-btn').disabled = false;
+}
+
+async function executeFaceSwap() {
+  var entries = Object.entries(faceSwap.mappings);
+  if (entries.length === 0) {
+    addMessage('bot', 'No mappings defined. Enter a mapping like <code>A to B</code> first.');
+    document.getElementById('send-btn').disabled = false;
+    return;
+  }
+
+  var ref = addMessage('bot', '<div class="fs-loading">Swapping ' + entries.length + ' face(s)&hellip; This may take a moment.</div>');
+
+  var mappingsObj = {};
+  entries.forEach(function(p) { mappingsObj[p[0]] = p[1]; });
+
+  var formData = new FormData();
+  formData.append('source_path', faceSwap.sourcePath);
+  formData.append('target_path', faceSwap.targetPath);
+  formData.append('mappings', JSON.stringify(mappingsObj));
+
+  try {
+    var res = await fetch('/api/face-swap/execute', { method: 'POST', body: formData });
+    var data = await res.json();
+    if (!res.ok || !data.success) {
+      ref.bubbleEl.innerHTML = '<span class="fs-error">' + (data.error || 'Face swap failed') + '</span>';
+      return;
+    }
+    ref.bubbleEl.innerHTML = 'Face swap complete!';
+    var imgWrap = document.createElement('div');
+    imgWrap.className = 'result-image';
+    imgWrap.innerHTML =
+      '<img src="' + data.output_url + '" alt="Face swap result" />' +
+      '<div class="result-image-footer">' +
+      '<span>Face Swap Output</span>' +
+      '<a class="dl-btn" href="' + data.output_url + '" download target="_blank" rel="noopener">Download</a>' +
+      '</div>';
+    ref.contentEl.insertBefore(imgWrap, ref.bubbleEl);
+
+    faceSwap.active = false;
+    faceSwap.step = null;
+    scrollBottom();
+  } catch (err) {
+    ref.bubbleEl.innerHTML = '<span class="fs-error">Error: ' + err.message + '</span>';
+  } finally {
+    document.getElementById('send-btn').disabled = false;
+  }
+}
+
+function cancelFaceSwap() {
+  faceSwap.active = false;
+  faceSwap.step = null;
+  faceSwap.mappings = {};
+  faceSwap.pendingMapping = null;
+  addMessage('bot', 'Face swap cancelled.');
 }
 
 function newChat() {
@@ -182,6 +585,10 @@ function newChat() {
   state.files = [];
   state.messages = [];
   state.sessionId = null;
+  faceSwap.active = false;
+  faceSwap.step = null;
+  faceSwap.mappings = {};
+  faceSwap.pendingMapping = null;
   const input = document.getElementById('chat-input');
   input.value = '';
   input.style.height = 'auto';

@@ -13,11 +13,18 @@ accelerate
 # Image handling & API
 Pillow>=10.0
 requests>=2.28
+PyJWT>=2.8
 numpy==1.26.4
 soundfile==0.13.1
 librosa==0.11.0
 tritonclient[http]==2.66.0
+tritonclient[grpc]==2.66.0
 praat-parselmouth==0.4.7
+
+# Face swap pipeline
+scikit-image>=0.21
+opencv-python-headless>=4.8
+python-dotenv>=1.0
 
 # Web server for custom HTML UI
 fastapi>=0.115

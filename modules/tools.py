@@ -6,8 +6,12 @@ import re
 
 # Tools that require image_path (user upload or output from a previous tool)
 IMAGE_TOOLS = {"colorize_image", "make_grayscale", "change_background"}
+# Tools that require image_path but produce video output
+VIDEO_TOOLS = {"image_to_video"}
 # Tools that require audio path (user upload or output from a previous tool)
 AUDIO_TOOLS = {"voice_clone", "voice_remix_rafi"}
+# Face swap tools need source_image_path and target_image_path (two images)
+FACE_SWAP_TOOLS = {"face_swap_detect", "face_swap_execute"}
 
 
 def mcp_tools_to_qwen_schema(mcp_tools: list) -> list:

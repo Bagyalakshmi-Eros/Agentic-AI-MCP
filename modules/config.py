@@ -5,17 +5,42 @@ This file is the new standardized home for configuration values. Existing code i
 ported 1:1 from the previous settings module to preserve runtime behavior.
 """
 
+from __future__ import annotations
+
+import os
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
 # ============================================================
 # EROS INNOVATION — Central Config
 # ============================================================
 
-# ── Hosted Qwen Image Edit API ────────────────────────────────────────────────
-QWEN_EDIT_API_URL = "https://pvv7qvxarf-proxy.shaktistudio.shakticloud.ai/submit"
-QWEN_EDIT_POLL_URL = "https://pvv7qvxarf-proxy.shaktistudio.shakticloud.ai/task-result"
-QWEN_EDIT_AUTH = (
-    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1dWlkIjoiYTJmN2I0NDMtMmU0Ny00OGVkLTkzZDQtMzM4MjZhNjk5NzBiIiwiZXhwIjoxNzc1MDQ5MjM4LCJvcmdfdXVpZCI6ImRhYjYwNmIyLThhMmQtNGI2OC04MTBhLWUxMjFjNTdmMmU4MCJ9.eUJ_zmwOM9YzVr2mzgoOBSh3f4luaaS37EqeIMM-5Iw"
+# ── Hosted ShaktiStudio Async APIs (shared auth; per-tool URL/model) ──────────
+SHAKTI_AUTH_TOKEN = (
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1dWlkIjoiZGM1MTA3MzMtZjIxMy00YWViLWE5OGYtZDM2OTIxMDYzMzgwIiwiZXhwIjoxNzk1MDcwODM4LCJvcmdfdXVpZCI6ImQwMWFlMmU5LWRiY2UtNDQ3MS1hZmJlLTdhZmQ4NDMwYWE0ZSJ9.SkU1e7aNptuYZnyGOWnG7EC08F12iVveDauMZYC-Nz0"
 )
-QWEN_EDIT_MODEL_NAME = "qwen-image-edit-af45075a-ff67-4c71-8c6e-8a805cd6abfb"
+
+# Image-edit style tools (require input image)
+COLORIZE_BASE_URL = "https://colorizeaait-proxy.shaktistudio.shakticloud.ai"
+COLORIZE_MODEL_NAME = "colorize-23852426-be61-441c-95f3-922f336c85da"
+
+SCENE_SWAP_BASE_URL = "https://backgroun443t-proxy.shaktistudio.shakticloud.ai"
+SCENE_SWAP_MODEL_NAME = "background-change-3972bc79-9588-466f-96cc-4544cd7872c3"
+
+# Text-to-image generation tool (prompt-only)
+TEXT2IMG_BASE_URL = "https://qwenimaglh26-proxy.shaktistudio.shakticloud.ai"
+TEXT2IMG_MODEL_NAME = "qwen-image-clone-d3b50933-67b6-4ccc-89c3-10e45ab94174"
+
+# Image-to-video generation tool (Kling AI)
+KLING_API_BASE = os.getenv("KLING_API_BASE", "https://api-singapore.klingai.com")
+KLING_ACCESS_KEY = os.getenv("KLING_ACCESS_KEY", "")
+KLING_SECRET_KEY = os.getenv("KLING_SECRET_KEY", "")
+KLING_MODEL_NAME = os.getenv("KLING_MODEL_NAME", "kling-v3")
+KLING_DEFAULT_DURATION = os.getenv("KLING_DEFAULT_DURATION", "5")
+KLING_DEFAULT_MODE = os.getenv("KLING_DEFAULT_MODE", "pro")
+KLING_DEFAULT_SOUND = os.getenv("KLING_DEFAULT_SOUND", "on")
 
 # Image edit generation settings
 EDIT_NUM_STEPS = 40
@@ -94,20 +119,38 @@ TEXT-TO-IMAGE (no image needed):
    → Use when the user wants to GENERATE a new image from a text description only (no uploaded image).
    → Triggers: "generate an image", "create an image", "draw", "make an image of", "picture of"
 
+IMAGE-TO-VIDEO (requires an image from the user):
+5. image_to_video(prompt: str, image_path: str, negative_prompt: str, duration: str, mode: str, sound: str)
+   → Use when the user wants to animate a provided image into a video.
+   → Triggers: "make this image move", "animate this image", "image to video", "turn this photo into a video", "create a video from this image"
+   → prompt = motion/action instruction for the uploaded image.
+
 AUDIO TOOLS (require an audio file from the user):
-5. voice_clone(prompt: str, voice_file_path: str, voice_id: str, language: str)
+6. voice_clone(prompt: str, voice_file_path: str, voice_id: str, language: str)
    → Use when the user wants to clone a voice and speak new text. They must upload an audio sample.
    → prompt = text to speak; voice_file_path = path to reference audio (handled by system).
 
-6. voice_remix_rafi(input_audio_path: str)
+7. voice_remix_rafi(input_audio_path: str)
    → Use when the user wants to remix their audio in "Rafi" style. They must upload an audio file.
    → Triggers: "rafi", "voice remix", "remix this audio"
+
+FACE SWAP TOOLS (require source and target images):
+8. face_swap_detect(source_image_path: str, target_image_path: str)
+   → Detect faces in both images and return numbered face previews.
+   → Triggers: "face swap", "swap faces", "swap face"
+   → Both source_image_path and target_image_path must be provided.
+
+9. face_swap_execute(source_image_path: str, target_image_path: str, mappings: str, use_gfpgan: bool, enhancer_blend: float)
+   → Execute face swap with index mappings (JSON string like {"0": 1}).
+   → Call ONLY after face_swap_detect has been used and the user provides mappings.
 
 Rules you MUST follow:
 - If the user asks for a BACKGROUND change (e.g. "change background to hills") and uploaded an image → use change_background. Put the description (e.g. "hills") in background_description.
 - "Black and white" or "grayscale" = use make_grayscale. "Colorize" = use colorize_image.
 - If the user asks to GENERATE an image from text only (no image uploaded) → use text_to_image with their description as prompt.
+- If the user asks to animate or turn an uploaded image into a video → use image_to_video. Put the motion instruction in prompt.
 - If the user asks for BOTH (e.g. "change background then make it B&W") → call change_background FIRST, then make_grayscale (the system chains the output).
+- For face swap: call face_swap_detect first to show face previews. Once the user specifies mappings, call face_swap_execute.
 - For voice_clone or voice_remix_rafi the user must have uploaded audio; if not, ask them to upload.
 - If the request is unclear or doesn't match any tool, reply briefly asking them to clarify.
 - Be concise. ALWAYS call the appropriate tool(s) when the intent is clear — do not just describe what you would do.
