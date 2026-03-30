@@ -7,6 +7,7 @@ project-level `data/outputs/`.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -135,16 +136,20 @@ TEXT2IMG_SUBMIT_URL = f"{TEXT2IMG_BASE_URL.rstrip('/')}/submit"
 TEXT2IMG_POLL_URL = f"{TEXT2IMG_BASE_URL.rstrip('/')}/task-result"
 
 
-def _poll_text2img_result(
+async def _poll_text2img_result(
     request_id: str, headers: dict, timeout_sec: int = 300, poll_interval: int = 2
 ) -> dict:
     start = time.time()
+    loop = asyncio.get_event_loop()
     while True:
-        resp = requests.get(
-            TEXT2IMG_POLL_URL,
-            headers=headers,
-            params={"request_id": request_id},
-            timeout=10,
+        resp = await loop.run_in_executor(
+            None,
+            lambda: requests.get(
+                TEXT2IMG_POLL_URL,
+                headers=headers,
+                params={"request_id": request_id},
+                timeout=10,
+            ),
         )
         resp.raise_for_status()
         data = resp.json()
@@ -160,11 +165,11 @@ def _poll_text2img_result(
 
         if time.time() - start > timeout_sec:
             raise TimeoutError("Text-to-image polling timed out")
-        time.sleep(poll_interval)
+        await asyncio.sleep(poll_interval)
 
 
 @mcp.tool()
-def text_to_image(prompt: str) -> dict:
+async def text_to_image(prompt: str) -> dict:
     print("\n[MCP Tool] text_to_image called")
     print(f"  prompt = {prompt!r}")
 
@@ -191,11 +196,16 @@ def text_to_image(prompt: str) -> dict:
     payload = {"name": TEXT2IMG_MODEL_NAME, "input_data": input_data}
 
     try:
-        submit_resp = requests.post(
-            TEXT2IMG_SUBMIT_URL,
-            headers=headers,
-            json=payload,
-            timeout=30,
+        loop = asyncio.get_event_loop()
+
+        submit_resp = await loop.run_in_executor(
+            None,
+            lambda: requests.post(
+                TEXT2IMG_SUBMIT_URL,
+                headers=headers,
+                json=payload,
+                timeout=30,
+            ),
         )
         submit_resp.raise_for_status()
         submit_data = submit_resp.json()
@@ -205,7 +215,7 @@ def text_to_image(prompt: str) -> dict:
             return _error_dict(f"Missing correlation_id in submit response: {submit_data}")
 
         print("[text_to_image] Tracking request_id:", correlation_id)
-        result = _poll_text2img_result(correlation_id, headers=headers)
+        result = await _poll_text2img_result(correlation_id, headers=headers)
 
         url: Optional[str] = None
         if isinstance(result, dict):
@@ -227,7 +237,9 @@ def text_to_image(prompt: str) -> dict:
         if not url:
             return _error_dict(f"Could not find image URL in result: {result}")
 
-        resp_img = requests.get(url, timeout=60)
+        resp_img = await loop.run_in_executor(
+            None, lambda: requests.get(url, timeout=60)
+        )
         resp_img.raise_for_status()
 
         _ensure_output_dir()
@@ -263,7 +275,7 @@ def _generate_kling_token(expire_seconds: int = 1800) -> str:
     return token if isinstance(token, str) else token.decode("utf-8")
 
 
-def _poll_kling_task(
+async def _poll_kling_task(
     token: str,
     task_id: str,
     poll_interval: int = 10,
@@ -272,16 +284,19 @@ def _poll_kling_task(
     url = f"{KLING_API_BASE.rstrip('/')}/v1/videos/image2video/{task_id}"
     headers = {"Authorization": f"Bearer {token}"}
     elapsed = 0
+    loop = asyncio.get_event_loop()
 
     while elapsed < max_wait:
-        time.sleep(poll_interval)
+        await asyncio.sleep(poll_interval)
         elapsed += poll_interval
 
         if elapsed % 300 == 0:
             token = _generate_kling_token()
             headers["Authorization"] = f"Bearer {token}"
 
-        resp = requests.get(url, headers=headers, timeout=60)
+        resp = await loop.run_in_executor(
+            None, lambda: requests.get(url, headers=headers, timeout=60)
+        )
         resp.raise_for_status()
         data = resp.json()
         if data.get("code") != 0:
@@ -299,7 +314,7 @@ def _poll_kling_task(
 
 
 @mcp.tool()
-def image_to_video(
+async def image_to_video(
     prompt: str,
     image_path: str,
     negative_prompt: str = "",
@@ -322,6 +337,8 @@ def image_to_video(
         return _error_dict("Prompt is required for image-to-video generation.")
 
     try:
+        loop = asyncio.get_event_loop()
+
         token = _generate_kling_token()
         headers = {
             "Authorization": f"Bearer {token}",
@@ -339,11 +356,15 @@ def image_to_video(
             "external_task_id": "",
         }
 
-        submit_resp = requests.post(
-            f"{KLING_API_BASE.rstrip('/')}/v1/videos/image2video",
-            headers=headers,
-            json=payload,
-            timeout=120,
+        submit_url = f"{KLING_API_BASE.rstrip('/')}/v1/videos/image2video"
+        submit_resp = await loop.run_in_executor(
+            None,
+            lambda: requests.post(
+                submit_url,
+                headers=headers,
+                json=payload,
+                timeout=120,
+            ),
         )
         submit_resp.raise_for_status()
         submit_data = submit_resp.json()
@@ -357,7 +378,7 @@ def image_to_video(
             return _error_dict(f"Missing task_id in Kling response: {submit_data}")
 
         print(f"[image_to_video] Submitted task_id: {task_id}")
-        result = _poll_kling_task(token, task_id)
+        result = await _poll_kling_task(token, task_id)
 
         videos = result.get("task_result", {}).get("videos", [])
         if not videos:
@@ -368,7 +389,9 @@ def image_to_video(
         if not video_url:
             return _error_dict(f"Missing video URL in Kling result: {result}")
 
-        resp_video = requests.get(video_url, timeout=300)
+        resp_video = await loop.run_in_executor(
+            None, lambda: requests.get(video_url, timeout=300)
+        )
         resp_video.raise_for_status()
 
         _ensure_output_dir()

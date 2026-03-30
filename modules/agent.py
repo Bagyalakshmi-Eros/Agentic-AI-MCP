@@ -3,16 +3,160 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from typing import Optional
 
 from mcp import ClientSession
 from mcp.client.sse import sse_client
 
-from modules.config import MCP_SERVER_URL, SYSTEM_PROMPT
+from modules.config import KLING_DEFAULT_DURATION, MCP_SERVER_URL, SYSTEM_PROMPT
 from modules.inference import get_reasoning_components, run_qwen_inference
 from modules.memory import long_term_memory, session_manager
 from modules.planner import max_iterations
 from modules.tools import AUDIO_TOOLS, IMAGE_TOOLS, VIDEO_TOOLS, mcp_tools_to_qwen_schema
+
+# ── Pipeline intent detection & scene decomposition ───────────────────────────
+
+_PIPELINE_KEYWORDS = [
+    "generate a video", "create a video", "make a video",
+    "generate video", "create video", "make video",
+    "video of", "scene of", "sequence of",
+    "animate a scene", "generate a scene",
+]
+
+KLING_CLIP_DURATIONS = [5, 10]
+DEFAULT_VIDEO_DURATION = 30
+MAX_PIPELINE_SCENES = 20
+
+_DURATION_PATTERNS = [
+    (re.compile(
+        r"~?\s*(?:about|around|approximately|roughly)?\s*"
+        r"(\d+(?:\.\d+)?)\s*(?:minutes?|mins?)\b", re.IGNORECASE), "min"),
+    (re.compile(
+        r"~?\s*(?:about|around|approximately|roughly)?\s*"
+        r"(\d+(?:\.\d+)?)\s*(?:seconds?|secs?)\b", re.IGNORECASE), "sec"),
+    (re.compile(r"(\d+):(\d{2})\s*(?:min|duration|long)?", re.IGNORECASE), "minsec"),
+    (re.compile(
+        r"~?\s*(?:about|around|approximately|roughly)?\s*"
+        r"(\d+(?:\.\d+)?)\s*(?:hours?|hrs?)\b", re.IGNORECASE), "hr"),
+]
+
+
+def parse_video_duration(user_input: str) -> Optional[int]:
+    """
+    Extract the requested video duration in seconds from the user's prompt.
+    Returns None if no duration is found.
+    Handles: "~1 minute", "30 seconds", "2 min", "1:30", "about 90 secs", etc.
+    """
+    for pattern, unit in _DURATION_PATTERNS:
+        match = pattern.search(user_input)
+        if match:
+            if unit == "minsec":
+                return int(match.group(1)) * 60 + int(match.group(2))
+            val = float(match.group(1))
+            if unit == "min":
+                return max(5, int(val * 60))
+            elif unit == "sec":
+                return max(5, int(val))
+            elif unit == "hr":
+                return max(5, int(val * 3600))
+    return None
+
+
+def compute_pipeline_params(target_duration_sec: int) -> dict:
+    """
+    Given a target total video duration, compute the optimal Kling clip duration
+    and number of scenes needed.
+    """
+    if target_duration_sec <= 15:
+        clip_dur = 5
+    else:
+        clip_dur = 10
+
+    num_scenes = max(1, round(target_duration_sec / clip_dur))
+    num_scenes = min(num_scenes, MAX_PIPELINE_SCENES)
+
+    estimated_total = num_scenes * clip_dur
+
+    return {
+        "clip_duration": str(clip_dur),
+        "num_scenes": num_scenes,
+        "target_duration": target_duration_sec,
+        "estimated_total": estimated_total,
+    }
+
+
+def _build_decompose_prompt(num_scenes: int, target_duration: int) -> str:
+    """Build a dynamic system prompt for the scene decomposition LLM."""
+    return (
+        "You are a scene decomposition assistant for cinematic video generation.\n"
+        "When given a video generation request, respond ONLY with a JSON object — "
+        "no prose, no explanation, no markdown fences.\n"
+        'Format: {"mode": "pipeline", "scenes": [{"id": 1, "prompt": "..."}, ...]}\n'
+        "\n"
+        "Guidelines:\n"
+        f"- The target video is approximately {target_duration} seconds long.\n"
+        f"- Generate approximately {num_scenes} scene prompts to cover the full duration.\n"
+        "- If the user's script explicitly describes scenes, break each narrative scene "
+        "into multiple visual shots when it contains distinct actions, camera angles, "
+        "or moments. For example, a scene describing a character walking, then climbing, "
+        "then sitting down could become 2-3 separate shots.\n"
+        "- Each prompt must be a detailed, cinematic, self-contained image description "
+        "suitable for AI image generation — describe what the camera sees.\n"
+        "- Focus on visual composition: subject, environment, lighting, camera angle, "
+        "mood, and color palette.\n"
+        "- Do NOT include dialogue or voiceover text in the prompts.\n"
+        "- Prompts should flow logically to form a coherent visual narrative.\n"
+        "- Do NOT call any tool. Return only valid JSON."
+    )
+
+
+def is_pipeline_intent(user_input: str) -> bool:
+    """Return True if the user wants a multi-scene video generated from scratch."""
+    lower = user_input.lower()
+    return any(kw in lower for kw in _PIPELINE_KEYWORDS)
+
+
+def decompose_into_scenes(user_input: str) -> dict:
+    """
+    Parse the user's requested duration, compute optimal scene count and clip
+    duration, then ask Qwen to decompose the request into visual scene prompts.
+
+    Returns parsed dict with keys:
+      mode, scenes, clip_duration, target_duration, estimated_total
+    """
+    raw_duration = parse_video_duration(user_input)
+    target_sec = raw_duration if raw_duration else DEFAULT_VIDEO_DURATION
+
+    params = compute_pipeline_params(target_sec)
+    system_prompt = _build_decompose_prompt(params["num_scenes"], target_sec)
+
+    print(f"[Pipeline] Duration requested: {raw_duration}s (using {target_sec}s)")
+    print(f"[Pipeline] Params: {params}")
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_input},
+    ]
+    response = run_qwen_inference(messages, [])
+    raw = (response.get("text") or "").strip()
+
+    if raw.startswith("```"):
+        parts = raw.split("```")
+        raw = parts[1] if len(parts) > 1 else raw
+        if raw.startswith("json"):
+            raw = raw[4:]
+        raw = raw.strip()
+
+    plan = json.loads(raw)
+
+    plan["clip_duration"] = params["clip_duration"]
+    plan["target_duration"] = params["target_duration"]
+    plan["estimated_total"] = params["estimated_total"]
+
+    return plan
+
+# ─────────────────────────────────────────────────────────────────────────────
 
 
 def _build_user_message(user_prompt: str, image_path: str, audio_path: str) -> dict:

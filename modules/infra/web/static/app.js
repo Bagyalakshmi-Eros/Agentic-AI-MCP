@@ -262,6 +262,10 @@ async function sendMessage() {
       startFaceSwap(data.response_text);
       return;
     }
+    if (data.pipeline_started && data.pipeline_id) {
+      onPipelineStarted(data.pipeline_id, data.response_text);
+      return;
+    }
     const firstImage = data.output_images && data.output_images[0];
     const firstAudio = data.output_audios && data.output_audios[0];
     const firstVideo = data.output_videos && data.output_videos[0];
@@ -589,6 +593,11 @@ function newChat() {
   faceSwap.step = null;
   faceSwap.mappings = {};
   faceSwap.pendingMapping = null;
+  if (pipeline.pollTimer) { clearInterval(pipeline.pollTimer); pipeline.pollTimer = null; }
+  pipeline.id = null;
+  pipeline.approvedSet = new Set();
+  var pp = document.getElementById('pipeline-panel');
+  if (pp) { pp.style.display = 'none'; pp.innerHTML = ''; }
   const input = document.getElementById('chat-input');
   input.value = '';
   input.style.height = 'auto';
@@ -602,4 +611,224 @@ function clearChat() {
 function sleep(ms) {
   return new Promise(r => setTimeout(r, ms));
 }
+
+// ── Agentic Video Pipeline UI ─────────────────────────────────────────────────
+
+var pipeline = {
+  id: null,
+  pollTimer: null,
+  approvedSet: new Set(),
+};
+
+function onPipelineStarted(pipelineId, responseText) {
+  pipeline.id = pipelineId;
+  pipeline.approvedSet = new Set();
+  showChat();
+  addMessage('bot', responseText || 'Planning scenes... Generating images now.');
+  renderPipelineLoadingState();
+  pipeline.pollTimer = setInterval(function() { pollPipelineStatus(pipelineId); }, 2000);
+}
+
+async function pollPipelineStatus(pipelineId) {
+  try {
+    var res = await fetch('/pipeline/' + pipelineId + '/status');
+    if (!res.ok) return;
+    var state = await res.json();
+
+    if (state.status === 'images_ready') {
+      clearInterval(pipeline.pollTimer);
+      pipeline.pollTimer = null;
+      renderReviewPanel(state);
+    } else if (state.status === 'done') {
+      clearInterval(pipeline.pollTimer);
+      pipeline.pollTimer = null;
+      renderFinalVideo(state);
+    } else if (state.status === 'failed') {
+      clearInterval(pipeline.pollTimer);
+      pipeline.pollTimer = null;
+      renderPipelineError('Something went wrong. Please try again.');
+    }
+    // else: pending / approved / clips_ready — keep polling
+  } catch (err) {
+    console.error('[Pipeline] poll error:', err);
+  }
+}
+
+function getPipelinePanel() {
+  return document.getElementById('pipeline-panel');
+}
+
+function renderPipelineLoadingState() {
+  var panel = getPipelinePanel();
+  panel.style.display = 'block';
+  panel.innerHTML = '<div class="pipeline-status-msg">Generating scene images, please wait...</div>';
+  scrollBottom();
+}
+
+function renderReviewPanel(state) {
+  pipeline.approvedSet = new Set();
+  var panel = getPipelinePanel();
+
+  var cards = state.scenes.map(function(scene) {
+    if (scene.status === 'failed') {
+      return (
+        '<div class="scene-card scene-failed" id="scene-card-' + scene.id + '">' +
+        '<div class="scene-fail-msg">Image generation failed.<br/>' +
+        '<button class="btn-scene-regen" onclick="regenerateScene(' + scene.id + ')">Retry</button>' +
+        '</div>' +
+        '<p class="scene-prompt">' + escapeHtml(scene.prompt) + '</p>' +
+        '</div>'
+      );
+    }
+    return (
+      '<div class="scene-card" id="scene-card-' + scene.id + '">' +
+      '<img src="' + scene.image_url + '" alt="Scene ' + scene.id + '" />' +
+      '<p class="scene-prompt">' + escapeHtml(scene.prompt) + '</p>' +
+      '<div class="scene-actions">' +
+      '<button class="btn-approve" onclick="toggleApprove(' + scene.id + ', this)">Approve</button>' +
+      '<button class="btn-scene-regen" onclick="regenerateScene(' + scene.id + ')">Regenerate</button>' +
+      '</div>' +
+      '</div>'
+    );
+  }).join('');
+
+  panel.innerHTML =
+    '<div class="review-header">' +
+    '<h3>Review your scenes</h3>' +
+    '<p>Approve the ones you want in the final video.</p>' +
+    '</div>' +
+    '<div class="scene-grid">' + cards + '</div>' +
+    '<div class="review-footer">' +
+    '<button class="btn-proceed-all" onclick="approveAll()">Proceed with all</button>' +
+    '<button class="btn-proceed-selected" onclick="approveSelected()">Proceed with approved</button>' +
+    '</div>';
+
+  scrollBottom();
+}
+
+function escapeHtml(str) {
+  return (str || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function toggleApprove(sceneId, btn) {
+  var card = document.getElementById('scene-card-' + sceneId);
+  if (pipeline.approvedSet.has(sceneId)) {
+    pipeline.approvedSet.delete(sceneId);
+    btn.textContent = 'Approve';
+    if (card) card.classList.remove('approved');
+  } else {
+    pipeline.approvedSet.add(sceneId);
+    btn.textContent = 'Approved';
+    if (card) card.classList.add('approved');
+  }
+}
+
+function approveAll() {
+  var allIds = Array.from(document.querySelectorAll('.scene-card'))
+    .map(function(el) { return parseInt(el.id.replace('scene-card-', ''), 10); })
+    .filter(function(id) { return !isNaN(id); });
+  if (allIds.length === 0) {
+    addMessage('bot', 'No scenes available to approve.');
+    return;
+  }
+  submitApproval(allIds);
+}
+
+function approveSelected() {
+  if (pipeline.approvedSet.size === 0) {
+    addMessage('bot', 'Please approve at least one scene first.');
+    return;
+  }
+  submitApproval(Array.from(pipeline.approvedSet));
+}
+
+async function submitApproval(approvedIds) {
+  var panel = getPipelinePanel();
+  panel.innerHTML = '<div class="pipeline-status-msg">Generating video clips... this may take a few minutes.</div>';
+
+  try {
+    await fetch('/pipeline/' + pipeline.id + '/approve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approved_scene_ids: approvedIds }),
+    });
+  } catch (err) {
+    renderPipelineError('Failed to submit approval: ' + err.message);
+    return;
+  }
+
+  // Resume polling — waiting for 'done' status
+  pipeline.pollTimer = setInterval(function() { pollPipelineStatus(pipeline.id); }, 3000);
+}
+
+async function regenerateScene(sceneId) {
+  var card = document.getElementById('scene-card-' + sceneId);
+  if (card) card.innerHTML = '<div class="scene-regen-msg">Regenerating...</div>';
+
+  try {
+    await fetch('/pipeline/' + pipeline.id + '/regenerate/' + sceneId, { method: 'POST' });
+  } catch (err) {
+    if (card) card.innerHTML = '<div class="scene-fail-msg">Regeneration request failed.</div>';
+    return;
+  }
+
+  // Poll just this scene until it's generated
+  var checkTimer = setInterval(async function() {
+    try {
+      var res = await fetch('/pipeline/' + pipeline.id + '/status');
+      var state = await res.json();
+      var scene = (state.scenes || []).find(function(s) { return s.id === sceneId; });
+      if (!scene) return;
+      if (scene.status === 'generated' && scene.image_url) {
+        clearInterval(checkTimer);
+        var card2 = document.getElementById('scene-card-' + sceneId);
+        if (card2) {
+          card2.className = 'scene-card';
+          card2.innerHTML =
+            '<img src="' + scene.image_url + '" alt="Scene ' + sceneId + '" />' +
+            '<p class="scene-prompt">' + escapeHtml(scene.prompt) + '</p>' +
+            '<div class="scene-actions">' +
+            '<button class="btn-approve" onclick="toggleApprove(' + sceneId + ', this)">Approve</button>' +
+            '<button class="btn-scene-regen" onclick="regenerateScene(' + sceneId + ')">Regenerate</button>' +
+            '</div>';
+        }
+      } else if (scene.status === 'failed') {
+        clearInterval(checkTimer);
+        var card3 = document.getElementById('scene-card-' + sceneId);
+        if (card3) {
+          card3.className = 'scene-card scene-failed';
+          card3.innerHTML =
+            '<div class="scene-fail-msg">Failed again.<br/>' +
+            '<button class="btn-scene-regen" onclick="regenerateScene(' + sceneId + ')">Retry</button>' +
+            '</div>' +
+            '<p class="scene-prompt">' + escapeHtml(scene.prompt) + '</p>';
+        }
+      }
+    } catch (err) {
+      console.error('[Pipeline] regen poll error:', err);
+    }
+  }, 2000);
+}
+
+function renderFinalVideo(state) {
+  var panel = getPipelinePanel();
+  var videoUrl = state.final_video_url || ('/api/output?file=final_' + pipeline.id + '.mp4');
+  panel.innerHTML =
+    '<div class="final-video-wrap">' +
+    '<h3>Your video is ready!</h3>' +
+    '<video controls src="' + videoUrl + '" style="max-width:100%;border-radius:8px;"></video>' +
+    '<div class="result-image-footer">' +
+    '<span>Final Video</span>' +
+    '<a class="dl-btn" href="' + videoUrl + '" download target="_blank" rel="noopener">Download</a>' +
+    '</div>' +
+    '</div>';
+  scrollBottom();
+}
+
+function renderPipelineError(msg) {
+  var panel = getPipelinePanel();
+  panel.innerHTML = '<div class="pipeline-error-msg">' + escapeHtml(msg || 'Something went wrong. Please try again.') + '</div>';
+}
+
+// ── End Agentic Video Pipeline UI ─────────────────────────────────────────────
 

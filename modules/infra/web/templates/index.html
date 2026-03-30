@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-  <title>Eros Innovation — AI Automation</title>
+  <title>Creator Agent — AI Automation</title>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@300;400;500;600&family=Syne:wght@600;700;800&display=swap" rel="stylesheet"/>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
@@ -16,7 +16,7 @@
           <svg viewBox="0 0 24 24"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
         </div>
         <div>
-          <div class="logo-text">Eros Innovation</div>
+          <div class="logo-text">Creator Agent</div>
           <div class="logo-sub">AI Automation</div>
         </div>
       </div>
@@ -148,10 +148,16 @@
           <button class="chip chip-face-swap" type="button" onclick="startFaceSwap()">
             <span class="chip-icon">🔄</span> Face Swap
           </button>
+          <button class="chip" type="button" onclick="quickPrompt('Generate a video of ')">
+            <span class="chip-icon">🎬</span> Generate Video
+          </button>
         </div>
       </section>
 
       <section class="messages" id="messages" aria-live="polite" style="display:none;"></section>
+
+      <!-- Pipeline Review Panel — shown during agentic video generation -->
+      <div id="pipeline-panel" style="display:none;"></div>
     </div>
 
     <!-- INPUT AREA -->
@@ -196,7 +202,7 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=faceswap-flow-2"></script>
+  <script src="/static/app.js?v=pipeline-v1"></script>
 </body>
 </html>
 
