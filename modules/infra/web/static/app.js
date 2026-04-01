@@ -3,6 +3,7 @@ const state = {
   messages: [],
   files: [],
   sessionId: null,
+  pipelineMode: 'manual',  // 'auto' | 'manual'
 };
 
 const faceSwap = {
@@ -56,11 +57,35 @@ function parseMappingInput(text) {
   return null;
 }
 
+var _VIDEO_KEYWORDS = [
+  'generate a video', 'create a video', 'make a video',
+  'generate video', 'create video', 'make video',
+  'video of', 'scene of', 'sequence of',
+  'animate a scene', 'generate a scene',
+];
+
+function _looksLikeVideoPrompt(text) {
+  var lower = (text || '').toLowerCase();
+  for (var i = 0; i < _VIDEO_KEYWORDS.length; i++) {
+    if (lower.indexOf(_VIDEO_KEYWORDS[i]) !== -1) return true;
+  }
+  return false;
+}
+
 function autoResize(el) {
   el.style.height = 'auto';
   el.style.height = Math.min(el.scrollHeight, 180) + 'px';
   const hasText = el.value.trim() !== '';
   document.getElementById('send-btn').disabled = !hasText && state.files.length === 0;
+
+  var toggle = document.getElementById('pipeline-mode-toggle');
+  if (toggle) {
+    if (_looksLikeVideoPrompt(el.value)) {
+      toggle.classList.add('visible');
+    } else {
+      toggle.classList.remove('visible');
+    }
+  }
 }
 
 function handleKey(e) {
@@ -71,10 +96,31 @@ function handleKey(e) {
 }
 
 function quickPrompt(text) {
-  const input = document.getElementById('chat-input');
+  var input = document.getElementById('chat-input');
   input.value = text;
   input.focus();
   autoResize(input);
+  var toggle = document.getElementById('pipeline-mode-toggle');
+  if (toggle) {
+    if (_looksLikeVideoPrompt(text)) {
+      toggle.classList.add('visible');
+    } else {
+      toggle.classList.remove('visible');
+    }
+  }
+}
+
+function setPipelineMode(mode) {
+  state.pipelineMode = mode;
+  var manualBtn = document.getElementById('mode-btn-manual');
+  var autoBtn = document.getElementById('mode-btn-auto');
+  if (mode === 'auto') {
+    autoBtn.classList.add('active');
+    manualBtn.classList.remove('active');
+  } else {
+    manualBtn.classList.add('active');
+    autoBtn.classList.remove('active');
+  }
 }
 
 function handleFiles(files) {
@@ -244,11 +290,14 @@ async function sendMessage() {
   document.getElementById('file-strip').innerHTML = '';
   state.files = [];
   document.getElementById('send-btn').disabled = true;
+  var modeToggle = document.getElementById('pipeline-mode-toggle');
+  if (modeToggle) modeToggle.classList.remove('visible');
 
   const formData = new FormData();
   formData.append('message', text || '(file attached)');
   if (state.sessionId) formData.append('session_id', state.sessionId);
   if (sentFiles.length > 0) formData.append('file', sentFiles[0]);
+  formData.append('pipeline_mode', state.pipelineMode);
 
   try {
     const res = await fetch('/api/chat', { method: 'POST', body: formData });
@@ -263,7 +312,7 @@ async function sendMessage() {
       return;
     }
     if (data.pipeline_started && data.pipeline_id) {
-      onPipelineStarted(data.pipeline_id, data.response_text);
+      onPipelineStarted(data.pipeline_id, data.response_text, data.pipeline_mode || state.pipelineMode);
       return;
     }
     const firstImage = data.output_images && data.output_images[0];
@@ -596,12 +645,16 @@ function newChat() {
   if (pipeline.pollTimer) { clearInterval(pipeline.pollTimer); pipeline.pollTimer = null; }
   pipeline.id = null;
   pipeline.approvedSet = new Set();
+  pipeline.mode = 'manual';
   var pp = document.getElementById('pipeline-panel');
   if (pp) { pp.style.display = 'none'; pp.innerHTML = ''; }
   const input = document.getElementById('chat-input');
   input.value = '';
   input.style.height = 'auto';
   document.getElementById('send-btn').disabled = true;
+  var modeToggleReset = document.getElementById('pipeline-mode-toggle');
+  if (modeToggleReset) modeToggleReset.classList.remove('visible');
+  setPipelineMode('manual');
 }
 
 function clearChat() {
@@ -618,11 +671,13 @@ var pipeline = {
   id: null,
   pollTimer: null,
   approvedSet: new Set(),
+  mode: 'manual',
 };
 
-function onPipelineStarted(pipelineId, responseText) {
+function onPipelineStarted(pipelineId, responseText, mode) {
   pipeline.id = pipelineId;
   pipeline.approvedSet = new Set();
+  pipeline.mode = mode || 'manual';
   showChat();
   addMessage('bot', responseText || 'Planning scenes... Generating images now.');
   renderPipelineLoadingState();
@@ -633,22 +688,31 @@ async function pollPipelineStatus(pipelineId) {
   try {
     var res = await fetch('/pipeline/' + pipelineId + '/status');
     if (!res.ok) return;
-    var state = await res.json();
+    var pState = await res.json();
 
-    if (state.status === 'images_ready') {
+    if (pState.status === 'images_ready' && pipeline.mode === 'manual') {
       clearInterval(pipeline.pollTimer);
       pipeline.pollTimer = null;
-      renderReviewPanel(state);
-    } else if (state.status === 'done') {
+      renderReviewPanel(pState);
+    } else if (pState.status === 'images_ready' && pipeline.mode === 'auto') {
+      renderAutoProgress('Images generated. Running quality checks...');
+    } else if (pState.status === 'qa_checking') {
+      renderAutoProgress('Running character consistency QA checks...');
+    } else if (pState.status === 'qa_passed') {
+      renderAutoProgress('QA passed. Generating video clips — this may take a few minutes...');
+    } else if (pState.status === 'approved' || pState.status === 'clips_ready') {
+      var doneClips = (pState.scenes || []).filter(function(s) { return s.status === 'clip_ready'; }).length;
+      var totalScenes = (pState.scenes || []).length;
+      renderAutoProgress('Generating video clips... (' + doneClips + '/' + totalScenes + ' done)');
+    } else if (pState.status === 'done') {
       clearInterval(pipeline.pollTimer);
       pipeline.pollTimer = null;
-      renderFinalVideo(state);
-    } else if (state.status === 'failed') {
+      renderFinalVideo(pState);
+    } else if (pState.status === 'failed') {
       clearInterval(pipeline.pollTimer);
       pipeline.pollTimer = null;
       renderPipelineError('Something went wrong. Please try again.');
     }
-    // else: pending / approved / clips_ready — keep polling
   } catch (err) {
     console.error('[Pipeline] poll error:', err);
   }
@@ -661,7 +725,62 @@ function getPipelinePanel() {
 function renderPipelineLoadingState() {
   var panel = getPipelinePanel();
   panel.style.display = 'block';
-  panel.innerHTML = '<div class="pipeline-status-msg">Generating scene images, please wait...</div>';
+  if (pipeline.mode === 'auto') {
+    panel.innerHTML =
+      '<div class="auto-progress-wrap">' +
+      '<div class="auto-progress-header">Auto Mode</div>' +
+      '<div class="auto-progress-step active" id="auto-step-images">Generating scene images...</div>' +
+      '<div class="auto-progress-step" id="auto-step-qa">Character consistency QA</div>' +
+      '<div class="auto-progress-step" id="auto-step-video">Generating video clips</div>' +
+      '<div class="auto-progress-step" id="auto-step-merge">Merging final video</div>' +
+      '</div>';
+  } else {
+    panel.innerHTML = '<div class="pipeline-status-msg">Generating scene images, please wait...</div>';
+  }
+  scrollBottom();
+}
+
+function renderAutoProgress(message) {
+  var panel = getPipelinePanel();
+  if (!panel || panel.style.display === 'none') return;
+
+  var stepImages = document.getElementById('auto-step-images');
+  var stepQa = document.getElementById('auto-step-qa');
+  var stepVideo = document.getElementById('auto-step-video');
+  var stepMerge = document.getElementById('auto-step-merge');
+
+  if (!stepImages) {
+    panel.innerHTML = '<div class="pipeline-status-msg">' + escapeHtml(message) + '</div>';
+    return;
+  }
+
+  // Update steps based on message content
+  if (message.indexOf('quality checks') !== -1 || message.indexOf('QA check') !== -1) {
+    stepImages.className = 'auto-progress-step done';
+    stepImages.textContent = 'Images generated';
+    stepQa.className = 'auto-progress-step active';
+    stepQa.textContent = message;
+  } else if (message.indexOf('QA passed') !== -1) {
+    stepImages.className = 'auto-progress-step done';
+    stepImages.textContent = 'Images generated';
+    stepQa.className = 'auto-progress-step done';
+    stepQa.textContent = 'QA passed';
+    stepVideo.className = 'auto-progress-step active';
+    stepVideo.textContent = message;
+  } else if (message.indexOf('video clips') !== -1) {
+    stepImages.className = 'auto-progress-step done';
+    stepImages.textContent = 'Images generated';
+    stepQa.className = 'auto-progress-step done';
+    stepQa.textContent = 'QA passed';
+    stepVideo.className = 'auto-progress-step active';
+    stepVideo.textContent = message;
+  } else if (message.indexOf('Merging') !== -1) {
+    stepImages.className = 'auto-progress-step done';
+    stepQa.className = 'auto-progress-step done';
+    stepVideo.className = 'auto-progress-step done';
+    stepMerge.className = 'auto-progress-step active';
+    stepMerge.textContent = message;
+  }
   scrollBottom();
 }
 

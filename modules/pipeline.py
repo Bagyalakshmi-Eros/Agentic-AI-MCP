@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
+import re
 import uuid
 from datetime import datetime
 
@@ -39,6 +41,8 @@ async def start_pipeline(
     pipeline_id: str,
     user_id: str = "default_user",
     clip_duration: str = "",
+    mode: str = "manual",
+    character_spec: str = "",
 ) -> dict:
     """Create initial pipeline state and persist to DB."""
     state = {
@@ -46,6 +50,9 @@ async def start_pipeline(
         "user_id": user_id,
         "original_prompt": original_prompt,
         "status": "pending",
+        "mode": mode,
+        "character_spec": character_spec,
+        "pipeline_seed": random.randint(0, 2**31),
         "clip_duration": clip_duration or KLING_DEFAULT_DURATION,
         "created_at": datetime.utcnow().isoformat(),
         "updated_at": datetime.utcnow().isoformat(),
@@ -77,9 +84,44 @@ async def _call_mcp_tool(tool_name: str, arguments: dict) -> dict:
             return {"success": False, "error": "Empty MCP response"}
 
 
+_NEGATIVE_RE = re.compile(r"^NEGATIVE:\s*(.+)", re.MULTILINE | re.IGNORECASE)
+
+
+def parse_character_spec(character_spec: str) -> tuple[str, str]:
+    """
+    Split a structured character spec into (visual_spec, negative_prompt).
+    The NEGATIVE: line is extracted so it can be sent as a separate API param.
+    Everything else is the visual spec that gets prepended to the scene prompt.
+    """
+    if not character_spec:
+        return "", ""
+
+    neg_match = _NEGATIVE_RE.search(character_spec)
+    if neg_match:
+        negative_prompt = neg_match.group(1).strip()
+        visual_spec = _NEGATIVE_RE.sub("", character_spec).strip()
+    else:
+        negative_prompt = ""
+        visual_spec = character_spec.strip()
+
+    return visual_spec, negative_prompt
+
+
+def _apply_character_spec(prompt: str, character_spec: str) -> str:
+    """Prepend the visual portion of the character spec directly into the prompt."""
+    if not character_spec:
+        return prompt
+    visual_spec, _ = parse_character_spec(character_spec)
+    if not visual_spec:
+        return prompt
+    return f"{visual_spec}\n\nSCENE: {prompt}"
+
+
 async def run_text_to_image_phase(pipeline_id: str) -> dict:
     """
     Call text_to_image for every scene in parallel.
+    Prepends the character consistency spec to each scene prompt.
+    Passes negative_prompt and a fixed seed for visual consistency.
     Updates each scene's image_path and status in DB as results come in.
     Sets pipeline status to 'images_ready' when all done.
     """
@@ -87,9 +129,19 @@ async def run_text_to_image_phase(pipeline_id: str) -> dict:
     if not state:
         raise ValueError(f"Pipeline {pipeline_id} not found")
 
+    character_spec = state.get("character_spec", "")
+    pipeline_seed = state.get("pipeline_seed", -1)
+    _, negative_prompt = parse_character_spec(character_spec)
+
     async def generate_one(scene: dict) -> None:
+        enriched_prompt = _apply_character_spec(scene["prompt"], character_spec)
+        tool_args = {"prompt": enriched_prompt}
+        if negative_prompt:
+            tool_args["negative_prompt"] = negative_prompt
+        if pipeline_seed >= 0:
+            tool_args["seed"] = pipeline_seed
         try:
-            result = await _call_mcp_tool("text_to_image", {"prompt": scene["prompt"]})
+            result = await _call_mcp_tool("text_to_image", tool_args)
             if result.get("success") and result.get("output_path"):
                 await update_scene(pipeline_id, scene["id"], {
                     "image_path": result["output_path"],
@@ -165,6 +217,88 @@ async def run_image_to_video_phase(pipeline_id: str, approved_ids: list) -> dict
 
     await update_pipeline_status(pipeline_id, "clips_ready")
     return await load_state(pipeline_id)
+
+
+async def run_auto_qa_phase(pipeline_id: str, max_retries: int = 2) -> dict:
+    """
+    Auto mode only: check scene generation results, auto-regenerate failures.
+    Uses the LLM-based QA check for prompt alignment, then retries failed or
+    flagged scenes up to *max_retries* times.  Sets status to 'qa_passed'.
+    """
+    from modules.agent import qa_check_scenes
+
+    state = await load_state(pipeline_id)
+    if not state:
+        raise ValueError(f"Pipeline {pipeline_id} not found")
+
+    await update_pipeline_status(pipeline_id, "qa_checking")
+    character_spec = state.get("character_spec", "")
+    pipeline_seed = state.get("pipeline_seed", -1)
+    _, negative_prompt = parse_character_spec(character_spec)
+
+    for attempt in range(max_retries):
+        state = await load_state(pipeline_id)
+        scenes = state["scenes"]
+
+        hard_failures = [s for s in scenes if s["status"] == "failed"]
+        qa_flagged_ids = qa_check_scenes(character_spec, scenes)
+        regen_ids = {s["id"] for s in hard_failures} | set(qa_flagged_ids)
+
+        if not regen_ids:
+            break
+
+        print(f"[Pipeline QA] Attempt {attempt + 1}: regenerating scenes {sorted(regen_ids)}")
+
+        async def regenerate_one(scene: dict) -> None:
+            enriched_prompt = _apply_character_spec(scene["prompt"], character_spec)
+            tool_args = {"prompt": enriched_prompt}
+            if negative_prompt:
+                tool_args["negative_prompt"] = negative_prompt
+            if pipeline_seed >= 0:
+                tool_args["seed"] = pipeline_seed
+            try:
+                result = await _call_mcp_tool("text_to_image", tool_args)
+                if result.get("success") and result.get("output_path"):
+                    await update_scene(pipeline_id, scene["id"], {
+                        "image_path": result["output_path"],
+                        "status": "generated",
+                        "error": None,
+                    })
+                else:
+                    await update_scene(pipeline_id, scene["id"], {
+                        "status": "failed",
+                        "error": result.get("error", "Regeneration failed"),
+                    })
+            except Exception as exc:
+                await update_scene(pipeline_id, scene["id"], {
+                    "status": "failed",
+                    "error": str(exc),
+                })
+
+        to_regen = [s for s in scenes if s["id"] in regen_ids]
+        await asyncio.gather(*[regenerate_one(s) for s in to_regen])
+
+    await update_pipeline_status(pipeline_id, "qa_passed")
+    return await load_state(pipeline_id)
+
+
+async def run_full_auto_pipeline(pipeline_id: str) -> str:
+    """
+    Auto mode: run the entire pipeline without user intervention.
+    Chains: images → QA → video clips → merge.
+    """
+    await run_text_to_image_phase(pipeline_id)
+    await run_auto_qa_phase(pipeline_id)
+
+    state = await load_state(pipeline_id)
+    all_generated = [s["id"] for s in state["scenes"] if s["status"] == "generated"]
+
+    if not all_generated:
+        await update_pipeline_status(pipeline_id, "failed")
+        raise RuntimeError("No scenes were successfully generated after QA.")
+
+    await run_image_to_video_phase(pipeline_id, all_generated)
+    return await merge_clips(pipeline_id)
 
 
 async def merge_clips(pipeline_id: str) -> str:

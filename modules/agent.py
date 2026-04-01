@@ -17,6 +17,8 @@ from modules.tools import AUDIO_TOOLS, IMAGE_TOOLS, VIDEO_TOOLS, mcp_tools_to_qw
 
 # ── Pipeline intent detection & scene decomposition ───────────────────────────
 
+PIPELINE_MODES = ("auto", "manual")
+
 _PIPELINE_KEYWORDS = [
     "generate a video", "create a video", "make a video",
     "generate video", "create video", "make video",
@@ -27,6 +29,18 @@ _PIPELINE_KEYWORDS = [
 KLING_CLIP_DURATIONS = [5, 10]
 DEFAULT_VIDEO_DURATION = 30
 MAX_PIPELINE_SCENES = 20
+
+_EXPLICIT_SCENE_PATTERN = re.compile(
+    r"\bSCENE\s*\d+\b", re.IGNORECASE
+)
+
+
+def count_explicit_scenes(user_input: str) -> int:
+    """Count how many explicitly numbered scenes the user described (e.g. SCENE 1, SCENE 2)."""
+    matches = _EXPLICIT_SCENE_PATTERN.findall(user_input)
+    unique = {m.upper() for m in matches}
+    return len(unique)
+
 
 _DURATION_PATTERNS = [
     (re.compile(
@@ -63,31 +77,92 @@ def parse_video_duration(user_input: str) -> Optional[int]:
     return None
 
 
-def compute_pipeline_params(target_duration_sec: int) -> dict:
+def compute_pipeline_params(target_duration_sec: int, explicit_scenes: int = 0) -> dict:
     """
-    Given a target total video duration, compute the optimal Kling clip duration
-    and number of scenes needed.
+    Find the best (clip_duration, num_clips) combination to match the target
+    video duration.  Kling only supports 5 s and 10 s clips.
+
+    Scoring (lower is better):
+      1. Duration gap  — |actual_total − target| should be minimal.
+      2. Scene penalty  — when the user explicitly defined N scenes, we must
+         never produce fewer clips than N (that would merge scenes).  Clean
+         multiples of N are preferred so the LLM can evenly split shots.
+      3. Prefer longer clips (fewer API calls) as a tiebreaker.
     """
-    if target_duration_sec <= 15:
-        clip_dur = 5
-    else:
-        clip_dur = 10
+    candidates = []
+    for clip_dur in KLING_CLIP_DURATIONS:
+        num_clips = max(1, round(target_duration_sec / clip_dur))
+        num_clips = min(num_clips, MAX_PIPELINE_SCENES)
+        total = num_clips * clip_dur
+        diff = abs(total - target_duration_sec)
 
-    num_scenes = max(1, round(target_duration_sec / clip_dur))
-    num_scenes = min(num_scenes, MAX_PIPELINE_SCENES)
+        if explicit_scenes > 0:
+            if num_clips < explicit_scenes:
+                penalty = 100 + (explicit_scenes - num_clips)
+            elif num_clips % explicit_scenes == 0:
+                penalty = 0
+            else:
+                penalty = num_clips % explicit_scenes
+        else:
+            penalty = 0
 
-    estimated_total = num_scenes * clip_dur
+        # Tiebreaker: prefer 10 s (fewer images, fewer API calls)
+        candidates.append((diff, penalty, -clip_dur, clip_dur, num_clips, total))
+
+    candidates.sort()
+    _, _, _, clip_dur, num_clips, estimated_total = candidates[0]
 
     return {
         "clip_duration": str(clip_dur),
-        "num_scenes": num_scenes,
+        "num_clips": num_clips,
         "target_duration": target_duration_sec,
         "estimated_total": estimated_total,
+        "scenes_from_user": explicit_scenes > 0,
+        "user_scene_count": explicit_scenes,
     }
 
 
-def _build_decompose_prompt(num_scenes: int, target_duration: int) -> str:
+def _build_decompose_prompt(
+    num_clips: int,
+    target_duration: int,
+    clip_duration: int,
+    scenes_from_user: bool,
+    user_scene_count: int,
+) -> str:
     """Build a dynamic system prompt for the scene decomposition LLM."""
+    if scenes_from_user:
+        shots_per_scene = num_clips // user_scene_count
+        leftover = num_clips % user_scene_count
+        if shots_per_scene == 1 and leftover == 0:
+            scene_count_instruction = (
+                f"- The user has explicitly described {user_scene_count} scenes.\n"
+                f"- You MUST produce EXACTLY {num_clips} image prompts — one per scene.\n"
+                "- Do NOT merge, skip, or reduce any scene.\n"
+            )
+        else:
+            scene_count_instruction = (
+                f"- The user has explicitly described {user_scene_count} narrative scenes.\n"
+                f"- To reach ~{target_duration}s at {clip_duration}s per clip, we need "
+                f"{num_clips} image prompts total.\n"
+                f"- Expand each narrative scene into {shots_per_scene}"
+                + (f"–{shots_per_scene + 1}" if leftover else "")
+                + " visual shots (different camera angles, moments, or actions "
+                "within that scene).\n"
+                "- Do NOT skip or merge any of the user's scenes.\n"
+            )
+        scene_count_instruction += (
+            f"- Each clip will be {clip_duration} seconds long "
+            f"(total ≈ {num_clips * clip_duration}s).\n"
+        )
+    else:
+        scene_count_instruction = (
+            f"- The target video is approximately {target_duration} seconds long.\n"
+            f"- Generate exactly {num_clips} image prompts "
+            f"({clip_duration}s per clip = {num_clips * clip_duration}s total).\n"
+            "- If the script describes distinct narrative moments, create one prompt "
+            "per moment. Otherwise, break the narrative into logical visual beats.\n"
+        )
+
     return (
         "You are a scene decomposition assistant for cinematic video generation.\n"
         "When given a video generation request, respond ONLY with a JSON object — "
@@ -95,12 +170,7 @@ def _build_decompose_prompt(num_scenes: int, target_duration: int) -> str:
         'Format: {"mode": "pipeline", "scenes": [{"id": 1, "prompt": "..."}, ...]}\n'
         "\n"
         "Guidelines:\n"
-        f"- The target video is approximately {target_duration} seconds long.\n"
-        f"- Generate approximately {num_scenes} scene prompts to cover the full duration.\n"
-        "- If the user's script explicitly describes scenes, break each narrative scene "
-        "into multiple visual shots when it contains distinct actions, camera angles, "
-        "or moments. For example, a scene describing a character walking, then climbing, "
-        "then sitting down could become 2-3 separate shots.\n"
+        + scene_count_instruction +
         "- Each prompt must be a detailed, cinematic, self-contained image description "
         "suitable for AI image generation — describe what the camera sees.\n"
         "- Focus on visual composition: subject, environment, lighting, camera angle, "
@@ -119,8 +189,15 @@ def is_pipeline_intent(user_input: str) -> bool:
 
 def decompose_into_scenes(user_input: str) -> dict:
     """
-    Parse the user's requested duration, compute optimal scene count and clip
-    duration, then ask Qwen to decompose the request into visual scene prompts.
+    Parse the user's requested duration, detect explicit scene definitions,
+    compute optimal clip count and clip duration, then ask Qwen to decompose
+    the request into visual scene/shot prompts.
+
+    Priority:
+      1. If the user explicitly numbered scenes (SCENE 1, SCENE 2 …), honour
+         that count and compute how many clips are needed to fill the duration.
+         Scenes may be expanded into multiple shots.
+      2. Otherwise, compute clip count purely from the requested duration.
 
     Returns parsed dict with keys:
       mode, scenes, clip_duration, target_duration, estimated_total
@@ -128,10 +205,19 @@ def decompose_into_scenes(user_input: str) -> dict:
     raw_duration = parse_video_duration(user_input)
     target_sec = raw_duration if raw_duration else DEFAULT_VIDEO_DURATION
 
-    params = compute_pipeline_params(target_sec)
-    system_prompt = _build_decompose_prompt(params["num_scenes"], target_sec)
+    explicit = count_explicit_scenes(user_input)
+    params = compute_pipeline_params(target_sec, explicit_scenes=explicit)
+    clip_dur = int(params["clip_duration"])
+    system_prompt = _build_decompose_prompt(
+        num_clips=params["num_clips"],
+        target_duration=target_sec,
+        clip_duration=clip_dur,
+        scenes_from_user=params["scenes_from_user"],
+        user_scene_count=params.get("user_scene_count", 0),
+    )
 
     print(f"[Pipeline] Duration requested: {raw_duration}s (using {target_sec}s)")
+    print(f"[Pipeline] Explicit user scenes detected: {explicit}")
     print(f"[Pipeline] Params: {params}")
 
     messages = [
@@ -150,11 +236,109 @@ def decompose_into_scenes(user_input: str) -> dict:
 
     plan = json.loads(raw)
 
+    actual_count = len(plan.get("scenes", []))
     plan["clip_duration"] = params["clip_duration"]
     plan["target_duration"] = params["target_duration"]
-    plan["estimated_total"] = params["estimated_total"]
+    plan["estimated_total"] = actual_count * clip_dur
 
     return plan
+
+
+_CHARACTER_SPEC_SYSTEM = (
+    "You are a character consistency assistant for cinematic AI video production.\n"
+    "Given a user's video script and scene prompts, produce a STRUCTURED CHARACTER "
+    "REFERENCE BLOCK using the exact format below. This block will be prepended to "
+    "every image-generation prompt so ALL generated images look visually identical.\n\n"
+    "You MUST output EXACTLY these labeled sections (no other text, no JSON, no markdown):\n\n"
+    "APPEARANCE: [Age, gender, ethnicity/skin tone with specific shade, exact height/build. "
+    "Be precise — e.g. 'medium-brown skin' not 'dark skin'.]\n"
+    "FACE: [Face shape, eye color, eyebrow style, nose shape, lip shape, jaw shape, "
+    "facial hair status — e.g. 'clean-shaven, no beard, no mustache'.]\n"
+    "HAIR: [Exact hair color, length, texture, style — e.g. 'short curly jet-black hair, "
+    "close-cropped on sides, slightly longer on top'.]\n"
+    "CLOTHING: [EXACT garments with specific colors — e.g. 'black sleeveless tank top, "
+    "navy blue fitted jeans, dark gray running shoes with white soles'. "
+    "Also state what they are NOT wearing — e.g. 'No jacket, no coat, no hat, no watch, "
+    "no jewelry, no backpack, no gloves'.]\n"
+    "STYLE: [Art/rendering style, lighting, color palette — e.g. '3D Pixar-style animation, "
+    "warm golden-hour lighting, soft shadows, vibrant saturated colors'.]\n"
+    "NEGATIVE: [Things the image model must AVOID — clothing variations, accessory changes, "
+    "style drift. e.g. 'different clothing, wardrobe change, jacket, coat, long sleeves, "
+    "hoodie, hat, glasses, facial hair, beard, different hair color, extra accessories, "
+    "photorealistic, live-action'. Always include 'different clothing, wardrobe change'.]\n\n"
+    "Rules:\n"
+    "- Be exhaustively specific. Vague descriptions like 'casual clothes' cause the image "
+    "model to generate different outfits each time.\n"
+    "- The CLOTHING section must list every visible garment and explicitly exclude alternatives.\n"
+    "- The NEGATIVE section is mandatory and must contain at least 8 exclusion terms.\n"
+    "- If the script has no identifiable characters (e.g. nature montage), output STYLE and "
+    "NEGATIVE sections only.\n"
+    "- Keep each section to 1–3 sentences. Total output under 200 words."
+)
+
+
+def build_character_consistency_spec(user_input: str, scenes: list) -> str:
+    """Ask Qwen to generate a reusable character / style reference block."""
+    scene_list = "\n".join(
+        f"  Scene {s['id']}: {s['prompt']}" for s in scenes
+    )
+    user_content = (
+        f"USER SCRIPT:\n{user_input}\n\n"
+        f"SCENE PROMPTS:\n{scene_list}"
+    )
+    messages = [
+        {"role": "system", "content": _CHARACTER_SPEC_SYSTEM},
+        {"role": "user", "content": user_content},
+    ]
+    response = run_qwen_inference(messages, [])
+    spec = (response.get("text") or "").strip()
+    spec = spec.replace("<|im_end|>", "").replace("<|endoftext|>", "").strip()
+    print(f"[Pipeline] Character spec ({len(spec)} chars): {spec[:120]}...")
+    return spec
+
+
+_QA_CHECK_SYSTEM = (
+    "You are a QA reviewer for an AI video pipeline. You are given a character "
+    "consistency reference and a list of scene prompts with their generation status. "
+    "For each scene that was generated successfully, decide if its prompt is well-aligned "
+    "with the character reference. If a prompt is missing key character details or "
+    "contradicts the reference, mark it for regeneration.\n\n"
+    "Respond ONLY with a JSON array of scene IDs that should be regenerated. "
+    "If all scenes look good, respond with an empty array: []\n"
+    "No prose, no explanation, no markdown fences — just the JSON array."
+)
+
+
+def qa_check_scenes(character_spec: str, scenes: list) -> list[int]:
+    """Return list of scene IDs that need regeneration based on prompt alignment."""
+    scene_list = "\n".join(
+        f"  Scene {s['id']} [{s.get('status','?')}]: {s['prompt']}"
+        for s in scenes
+    )
+    user_content = (
+        f"CHARACTER REFERENCE:\n{character_spec}\n\n"
+        f"SCENES:\n{scene_list}"
+    )
+    messages = [
+        {"role": "system", "content": _QA_CHECK_SYSTEM},
+        {"role": "user", "content": user_content},
+    ]
+    response = run_qwen_inference(messages, [])
+    raw = (response.get("text") or "").strip()
+    if raw.startswith("```"):
+        parts = raw.split("```")
+        raw = parts[1] if len(parts) > 1 else raw
+        if raw.startswith("json"):
+            raw = raw[4:]
+        raw = raw.strip()
+    try:
+        ids = json.loads(raw)
+        if isinstance(ids, list):
+            return [int(i) for i in ids]
+    except (json.JSONDecodeError, ValueError):
+        pass
+    return []
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 

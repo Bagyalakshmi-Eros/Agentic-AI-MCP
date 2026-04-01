@@ -1147,6 +1147,122 @@ a {
 }
 .btn-proceed-all:hover, .btn-proceed-selected:hover { opacity: 0.85; }
 
+/* ── PIPELINE MODE TOGGLE ──────────────────────────────── */
+
+.pipeline-mode-toggle {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.pipeline-mode-toggle.visible {
+  display: flex;
+}
+
+.mode-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+
+.mode-btn {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 12px;
+  background: rgba(15,23,42,0.7);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: all 0.18s;
+}
+
+.mode-btn:hover {
+  border-color: var(--border2);
+  color: var(--text-sub);
+}
+
+.mode-btn.active {
+  background: rgba(249,115,22,0.12);
+  border-color: var(--accent);
+  color: var(--accent2);
+}
+
+.mode-btn svg {
+  opacity: 0.7;
+}
+
+.mode-btn.active svg {
+  opacity: 1;
+  stroke: var(--accent2);
+}
+
+/* ── AUTO PROGRESS TRACKER ────────────────────────────── */
+
+.auto-progress-wrap {
+  padding: 8px 0;
+}
+
+.auto-progress-header {
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--accent2);
+  margin-bottom: 16px;
+}
+
+.auto-progress-step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 6px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  color: var(--text-muted);
+  background: rgba(15,23,42,0.4);
+  border-left: 3px solid var(--border);
+  transition: all 0.25s;
+}
+
+.auto-progress-step::before {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--border2);
+  flex-shrink: 0;
+  transition: background 0.25s;
+}
+
+.auto-progress-step.active {
+  color: var(--text);
+  background: rgba(249,115,22,0.06);
+  border-left-color: var(--accent);
+  animation: pulse 1.8s ease-in-out infinite;
+}
+
+.auto-progress-step.active::before {
+  background: var(--accent);
+  box-shadow: 0 0 8px rgba(249,115,22,0.5);
+}
+
+.auto-progress-step.done {
+  color: #4ade80;
+  background: rgba(74,222,128,0.05);
+  border-left-color: #4ade80;
+  animation: none;
+}
+
+.auto-progress-step.done::before {
+  background: #4ade80;
+}
+
 .final-video-wrap {
   text-align: center;
 }

@@ -169,9 +169,15 @@ async def _poll_text2img_result(
 
 
 @mcp.tool()
-async def text_to_image(prompt: str) -> dict:
+async def text_to_image(
+    prompt: str,
+    negative_prompt: str = "",
+    seed: int = -1,
+) -> dict:
     print("\n[MCP Tool] text_to_image called")
     print(f"  prompt = {prompt!r}")
+    print(f"  negative_prompt = {negative_prompt!r}")
+    print(f"  seed = {seed!r}")
 
     if not prompt:
         return _error_dict("Prompt is required")
@@ -183,8 +189,8 @@ async def text_to_image(prompt: str) -> dict:
 
     input_data = {
         "prompt": prompt,
-        "negative_prompt": "",
-        "seed": -1,
+        "negative_prompt": negative_prompt,
+        "seed": seed,
         "num_inference_steps": 40,
         "guidance_scale": 1,
         "num_images_per_prompt": 2,

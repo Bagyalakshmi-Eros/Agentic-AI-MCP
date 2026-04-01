@@ -16,11 +16,24 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from modules.agent import ErosAgent, is_pipeline_intent, decompose_into_scenes
+from modules.agent import (
+    ErosAgent,
+    build_character_consistency_spec,
+    decompose_into_scenes,
+    is_pipeline_intent,
+)
 from modules.config import WEB_HOST, WEB_PORT
 from modules.memory import session_manager
 from modules.paths import OUTPUT_DIR, UPLOAD_DIR
-from modules.pipeline import generate_pipeline_id, merge_clips, run_image_to_video_phase, run_text_to_image_phase, start_pipeline
+from modules.pipeline import (
+    _apply_character_spec,
+    generate_pipeline_id,
+    merge_clips,
+    run_full_auto_pipeline,
+    run_image_to_video_phase,
+    run_text_to_image_phase,
+    start_pipeline,
+)
 from modules.pipeline_memory import load_state, update_scene, get_user_history
 
 
@@ -74,6 +87,7 @@ async def api_chat(
     message: str = Form(""),
     session_id: Optional[str] = Form(None),
     file: Optional[UploadFile] = File(None),
+    pipeline_mode: Optional[str] = Form("manual"),
 ):
     message = (message or "").strip()
     if not message and not file:
@@ -111,6 +125,10 @@ async def api_chat(
     # ── Agentic Video Pipeline routing ────────────────────────────────────────
     # Fires only when: no file uploaded + user clearly asks for multi-scene video
     if not image_path and not audio_path and is_pipeline_intent(message):
+        mode = (pipeline_mode or "manual").strip().lower()
+        if mode not in ("auto", "manual"):
+            mode = "manual"
+
         pipeline_id = generate_pipeline_id()
         loop = __import__("asyncio").get_event_loop()
         try:
@@ -130,12 +148,25 @@ async def api_chat(
         target_duration = scene_plan.pop("target_duration", None)
         estimated_total = scene_plan.pop("estimated_total", None)
 
+        # Build the character consistency spec (shared by both modes)
+        try:
+            character_spec = await loop.run_in_executor(
+                executor,
+                lambda: build_character_consistency_spec(
+                    message, scene_plan.get("scenes", [])
+                ),
+            )
+        except Exception as exc:
+            print(f"[Pipeline] Character spec generation failed, proceeding without: {exc}")
+            character_spec = ""
+
         await start_pipeline(
             message, scene_plan, pipeline_id,
             user_id="default_user",
             clip_duration=clip_duration,
+            mode=mode,
+            character_spec=character_spec,
         )
-        __import__("asyncio").create_task(run_text_to_image_phase(pipeline_id))
 
         n = len(scene_plan.get("scenes", []))
         duration_note = ""
@@ -150,17 +181,37 @@ async def api_chat(
             else:
                 duration_note = f" (~{estimated_total}s estimated)"
 
-        return {
-            "session_id": session_id,
-            "response_text": (
-                f"Planning {n} scene{'s' if n != 1 else ''} for your video{duration_note}. "
-                "Generating images now — I'll show them to you shortly."
-            ),
-            "output_images": [], "output_audios": [], "output_videos": [],
-            "success": True,
-            "pipeline_started": True,
-            "pipeline_id": pipeline_id,
-        }
+        if mode == "auto":
+            __import__("asyncio").create_task(
+                _run_auto_pipeline_safe(pipeline_id)
+            )
+            return {
+                "session_id": session_id,
+                "response_text": (
+                    f"Auto mode: planning {n} scene{'s' if n != 1 else ''}{duration_note}. "
+                    "I'll generate images, run quality checks, create video clips, "
+                    "and deliver the final video — no action needed from you."
+                ),
+                "output_images": [], "output_audios": [], "output_videos": [],
+                "success": True,
+                "pipeline_started": True,
+                "pipeline_id": pipeline_id,
+                "pipeline_mode": "auto",
+            }
+        else:
+            __import__("asyncio").create_task(run_text_to_image_phase(pipeline_id))
+            return {
+                "session_id": session_id,
+                "response_text": (
+                    f"Planning {n} scene{'s' if n != 1 else ''} for your video{duration_note}. "
+                    "Generating images now — I'll show them to you shortly for review."
+                ),
+                "output_images": [], "output_audios": [], "output_videos": [],
+                "success": True,
+                "pipeline_started": True,
+                "pipeline_id": pipeline_id,
+                "pipeline_mode": "manual",
+            }
     # ─────────────────────────────────────────────────────────────────────────
 
     def run_agent():
@@ -203,6 +254,16 @@ async def api_chat(
         "success": result.get("success", False),
         "face_swap_start": False,
     }
+
+
+async def _run_auto_pipeline_safe(pipeline_id: str) -> None:
+    """Background wrapper for the full auto pipeline with error handling."""
+    try:
+        await run_full_auto_pipeline(pipeline_id)
+    except Exception as exc:
+        print(f"[Pipeline] Auto pipeline error for {pipeline_id}: {exc}")
+        from modules.pipeline_memory import update_pipeline_status
+        await update_pipeline_status(pipeline_id, "failed")
 
 
 @app.get("/api/output")
@@ -355,7 +416,6 @@ async def pipeline_status(pipeline_id: str):
     if not state:
         return JSONResponse({"error": "Pipeline not found"}, status_code=404)
 
-    # Convert local file paths → /api/output URLs for the frontend
     for scene in state.get("scenes", []):
         img = scene.get("image_path")
         if img and os.path.isfile(img):
@@ -371,11 +431,13 @@ async def pipeline_status(pipeline_id: str):
         else:
             scene["clip_url"] = None
 
-    # Attach final video URL when pipeline is done
     if state.get("status") == "done":
         final_path = str(OUTPUT_DIR / f"final_{pipeline_id}.mp4")
         if os.path.isfile(final_path):
             state["final_video_url"] = f"/api/output?file=final_{pipeline_id}.mp4"
+
+    # Don't leak the full character spec to the frontend
+    state.pop("character_spec", None)
 
     return state
 
@@ -421,7 +483,7 @@ async def pipeline_approve(pipeline_id: str, request: Request):
 
 @app.post("/pipeline/{pipeline_id}/regenerate/{scene_id}")
 async def pipeline_regenerate_scene(pipeline_id: str, scene_id: int):
-    """Re-run text_to_image for a single rejected/failed scene."""
+    """Re-run text_to_image for a single rejected/failed scene, with character spec."""
     state = await load_state(pipeline_id)
     if not state:
         return JSONResponse({"error": "Pipeline not found"}, status_code=404)
@@ -430,10 +492,20 @@ async def pipeline_regenerate_scene(pipeline_id: str, scene_id: int):
     if not scene:
         return JSONResponse({"error": "Scene not found"}, status_code=404)
 
+    character_spec = state.get("character_spec", "")
+    pipeline_seed = state.get("pipeline_seed", -1)
+
     async def _regen():
-        from modules.pipeline import _call_mcp_tool
+        from modules.pipeline import _call_mcp_tool, parse_character_spec
+        enriched_prompt = _apply_character_spec(scene["prompt"], character_spec)
+        _, negative_prompt = parse_character_spec(character_spec)
+        tool_args = {"prompt": enriched_prompt}
+        if negative_prompt:
+            tool_args["negative_prompt"] = negative_prompt
+        if pipeline_seed >= 0:
+            tool_args["seed"] = pipeline_seed
         try:
-            result = await _call_mcp_tool("text_to_image", {"prompt": scene["prompt"]})
+            result = await _call_mcp_tool("text_to_image", tool_args)
             if result.get("success") and result.get("output_path"):
                 await update_scene(pipeline_id, scene_id, {
                     "image_path": result["output_path"],

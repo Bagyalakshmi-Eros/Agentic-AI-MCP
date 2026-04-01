@@ -165,6 +165,24 @@
       <div class="input-wrap">
         <div class="file-strip" id="file-strip"></div>
 
+        <!-- Pipeline mode toggle (visible only during video generation prompts) -->
+        <div class="pipeline-mode-toggle" id="pipeline-mode-toggle">
+          <span class="mode-label">Video mode:</span>
+          <button class="mode-btn active" id="mode-btn-manual" type="button" onclick="setPipelineMode('manual')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" width="14" height="14">
+              <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+            Manual
+          </button>
+          <button class="mode-btn" id="mode-btn-auto" type="button" onclick="setPipelineMode('auto')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" width="14" height="14">
+              <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
+            </svg>
+            Auto
+          </button>
+        </div>
+
         <div class="input-box">
           <div class="input-left">
             <button class="attach-btn" type="button" onclick="document.getElementById('file-input').click()" title="Attach file">
