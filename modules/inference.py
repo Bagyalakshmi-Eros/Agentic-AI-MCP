@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -16,6 +17,11 @@ _torch_dtype = _dtype_map.get(REASONING_DTYPE, torch.bfloat16)
 
 _reasoning_model = None
 _reasoning_tokenizer = None
+
+# Serialise all inference calls — PyTorch/accelerate device_map="auto" is not
+# thread-safe; concurrent calls from ThreadPoolExecutor cause the
+# "Tensor on device cuda:0 is not on the expected device meta!" crash.
+_inference_lock = threading.Lock()
 
 
 def get_reasoning_components():
@@ -35,29 +41,31 @@ def get_reasoning_components():
     return _reasoning_model, _reasoning_tokenizer
 
 
-def run_qwen_inference(messages: list, tools: list) -> dict:
+def run_qwen_inference(messages: list, tools: list, max_new_tokens: int = 512) -> dict:
     reasoning_model, reasoning_tokenizer = get_reasoning_components()
 
-    text_prompt = reasoning_tokenizer.apply_chat_template(
-        messages,
-        tools=tools if tools else None,
-        tokenize=False,
-        add_generation_prompt=True,
-    )
-
-    inputs = reasoning_tokenizer(
-        text_prompt,
-        return_tensors="pt",
-    ).to(reasoning_model.device)
-
-    with torch.no_grad():
-        output_ids = reasoning_model.generate(
-            **inputs,
-            max_new_tokens=512,
-            do_sample=False,
+    with _inference_lock:
+        text_prompt = reasoning_tokenizer.apply_chat_template(
+            messages,
+            tools=tools if tools else None,
+            tokenize=False,
+            add_generation_prompt=True,
         )
 
-    new_ids = output_ids[0][inputs["input_ids"].shape[1] :]
-    raw_response = reasoning_tokenizer.decode(new_ids, skip_special_tokens=False)
+        inputs = reasoning_tokenizer(
+            text_prompt,
+            return_tensors="pt",
+        ).to(reasoning_model.device)
+
+        with torch.no_grad():
+            output_ids = reasoning_model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+            )
+
+        new_ids = output_ids[0][inputs["input_ids"].shape[1] :]
+        raw_response = reasoning_tokenizer.decode(new_ids, skip_special_tokens=False)
+
     return parse_qwen_response(raw_response)
 

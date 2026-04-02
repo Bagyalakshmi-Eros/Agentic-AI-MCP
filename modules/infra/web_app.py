@@ -22,11 +22,12 @@ from modules.agent import (
     decompose_into_scenes,
     is_pipeline_intent,
 )
-from modules.config import WEB_HOST, WEB_PORT
+from modules.config import RESOLUTION_MAP, WEB_HOST, WEB_PORT
 from modules.memory import session_manager
 from modules.paths import OUTPUT_DIR, UPLOAD_DIR
 from modules.pipeline import (
     _apply_character_spec,
+    _call_mcp_tool,
     generate_pipeline_id,
     merge_clips,
     run_full_auto_pipeline,
@@ -47,7 +48,10 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="Eros Automation UI")
 agent = ErosAgent()
-executor = ThreadPoolExecutor(max_workers=2)
+# max_workers=1 — the LLM (device_map="auto") is not thread-safe; serialise
+# all blocking inference tasks through a single thread.  The _inference_lock
+# in inference.py provides a second layer of protection.
+executor = ThreadPoolExecutor(max_workers=1)
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
@@ -59,6 +63,54 @@ FACE_SWAP_INTENT_RE = re.compile(
 
 def _is_face_swap_intent(message: str) -> bool:
     return bool(FACE_SWAP_INTENT_RE.search((message or "").strip()))
+
+
+# ── Aspect ratio helpers ───────────────────────────────────────────────────────
+_VALID_RATIOS = {"1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"}
+_RATIO_RE = re.compile(r'\b(\d+:\d+)\b')
+
+# Text-to-image intent detection (web-layer, no LLM)
+_IMAGE_GEN_VERB_RE = re.compile(
+    r'^(generate|create|draw|make|produce|render|paint)\b',
+    re.IGNORECASE,
+)
+_IMAGE_GEN_NOUN_RE = re.compile(
+    r'\b(image|picture|photo|illustration|artwork|portrait|drawing|painting)\b',
+    re.IGNORECASE,
+)
+_EDITING_PRONOUN_RE = re.compile(
+    r'\b(it|this|the image|the photo|my image|my photo|this image|this photo)\b',
+    re.IGNORECASE,
+)
+
+
+def _extract_ratio(text: str) -> Optional[str]:
+    """Return the first valid aspect ratio found in text, or None."""
+    for m in _RATIO_RE.finditer(text or ""):
+        if m.group(1) in _VALID_RATIOS:
+            return m.group(1)
+    return None
+
+
+def _is_text_to_image_intent(text: str) -> bool:
+    """
+    Return True when the message is a text-to-image generation request.
+    Excludes pipeline (video), face-swap, and image-editing intents.
+    """
+    t = (text or "").strip()
+    if not t:
+        return False
+    if is_pipeline_intent(t):
+        return False
+    if _is_face_swap_intent(t):
+        return False
+    if _EDITING_PRONOUN_RE.search(t):   # editing an existing uploaded image
+        return False
+    if _IMAGE_GEN_NOUN_RE.search(t):    # explicit image noun
+        return True
+    if _IMAGE_GEN_VERB_RE.match(t):     # starts with generation verb ("generate a labrador")
+        return True
+    return False
 
 
 @app.middleware("http")
@@ -122,7 +174,155 @@ async def api_chat(
     if not session_id:
         session_id = agent.new_session()
 
-    # ── Agentic Video Pipeline routing ────────────────────────────────────────
+    # ── 1. Resume pending text-to-image: user is providing the aspect ratio ──
+    pending = session_manager.get_pending(session_id)
+    if pending and pending.get("awaiting_ratio_for") == "text_to_image":
+        ratio = _extract_ratio(message)
+        if not ratio:
+            return {
+                "session_id": session_id,
+                "response_text": (
+                    "Please provide a valid aspect ratio to continue: "
+                    "1:1, 16:9, 9:16, 4:3, 3:4, 3:2, or 2:3."
+                ),
+                "output_images": [], "output_audios": [], "output_videos": [],
+                "success": True,
+            }
+        session_manager.clear_pending(session_id)
+        original_prompt = pending["image_prompt"]
+        dims = RESOLUTION_MAP[ratio]
+        # Record this turn in session history before generating
+        session_manager.add_message(session_id=session_id, role="user", content=message)
+        try:
+            result = await _call_mcp_tool("text_to_image", {
+                "prompt": original_prompt,
+                "height": dims["height"],
+                "width": dims["width"],
+            })
+        except Exception as exc:
+            return {
+                "session_id": session_id,
+                "response_text": f"Image generation failed: {exc}",
+                "output_images": [], "output_audios": [], "output_videos": [],
+                "success": False,
+            }
+        image_url = None
+        if result.get("success") and result.get("output_path"):
+            out_path = result["output_path"]
+            if os.path.isfile(out_path):
+                image_url = f"/api/output?file={os.path.basename(out_path)}"
+        reply = f"Here is your generated image ({ratio})." if image_url else f"Image generation failed: {result.get('error', 'unknown error')}"
+        session_manager.add_message(session_id=session_id, role="assistant", content=reply)
+        return {
+            "session_id": session_id,
+            "response_text": reply,
+            "output_images": [image_url] if image_url else [],
+            "output_audios": [], "output_videos": [],
+            "success": bool(image_url),
+        }
+
+    # ── 2. Resume pending pipeline (manual mode): user is providing the ratio ─
+    if pending and pending.get("awaiting_ratio_for") == "pipeline":
+        ratio = _extract_ratio(message)
+        if not ratio:
+            return {
+                "session_id": session_id,
+                "response_text": (
+                    "Please provide a valid aspect ratio to continue: "
+                    "1:1, 16:9, 9:16, 4:3, 3:4, 3:2, or 2:3."
+                ),
+                "output_images": [], "output_audios": [], "output_videos": [],
+                "success": True,
+                "pipeline_started": False,
+            }
+        session_manager.clear_pending(session_id)
+        pd = pending["pipeline_data"]
+        pipeline_id = pd["pipeline_id"]
+        scene_plan = pd["scene_plan"]
+        mode = pd["mode"]
+        character_spec = pd["character_spec"]
+        clip_duration = pd["clip_duration"]
+        estimated_total = pd.get("estimated_total")
+        n = len(scene_plan.get("scenes", []))
+        duration_note = ""
+        if estimated_total:
+            if estimated_total >= 60:
+                mins, secs = divmod(estimated_total, 60)
+                duration_note = f" (~{mins}m{secs}s estimated)" if secs else f" (~{mins} min estimated)"
+            else:
+                duration_note = f" (~{estimated_total}s estimated)"
+        await start_pipeline(
+            pd["original_prompt"], scene_plan, pipeline_id,
+            user_id="default_user",
+            clip_duration=clip_duration,
+            mode=mode,
+            character_spec=character_spec,
+            aspect_ratio=ratio,
+        )
+        __import__("asyncio").create_task(run_text_to_image_phase(pipeline_id))
+        return {
+            "session_id": session_id,
+            "response_text": (
+                f"Using {ratio}. Generating {n} scene image{'s' if n != 1 else ''}"
+                f"{duration_note} — I'll show them shortly for review."
+            ),
+            "output_images": [], "output_audios": [], "output_videos": [],
+            "success": True,
+            "pipeline_started": True,
+            "pipeline_id": pipeline_id,
+            "pipeline_mode": "manual",
+        }
+
+    # ── 3. Text-to-image intent intercepted at web layer (bypasses LLM) ──────
+    if not image_path and not audio_path and _is_text_to_image_intent(message):
+        ratio = _extract_ratio(message)
+        if not ratio:
+            # No ratio in message → ask, save pending
+            session_manager.set_pending(session_id, {
+                "awaiting_ratio_for": "text_to_image",
+                "image_prompt": message,
+            })
+            session_manager.add_message(session_id=session_id, role="user", content=message)
+            reply = "Which aspect ratio do you prefer? (1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3)"
+            session_manager.add_message(session_id=session_id, role="assistant", content=reply)
+            return {
+                "session_id": session_id,
+                "response_text": reply,
+                "output_images": [], "output_audios": [], "output_videos": [],
+                "success": True,
+            }
+        # Ratio present in the same message → generate immediately
+        dims = RESOLUTION_MAP[ratio]
+        session_manager.add_message(session_id=session_id, role="user", content=message)
+        try:
+            result = await _call_mcp_tool("text_to_image", {
+                "prompt": message,
+                "height": dims["height"],
+                "width": dims["width"],
+            })
+        except Exception as exc:
+            return {
+                "session_id": session_id,
+                "response_text": f"Image generation failed: {exc}",
+                "output_images": [], "output_audios": [], "output_videos": [],
+                "success": False,
+            }
+        image_url = None
+        if result.get("success") and result.get("output_path"):
+            out_path = result["output_path"]
+            if os.path.isfile(out_path):
+                image_url = f"/api/output?file={os.path.basename(out_path)}"
+        reply = f"Here is your generated image ({ratio})." if image_url else f"Image generation failed: {result.get('error', 'unknown error')}"
+        session_manager.add_message(session_id=session_id, role="assistant", content=reply)
+        return {
+            "session_id": session_id,
+            "response_text": reply,
+            "output_images": [image_url] if image_url else [],
+            "output_audios": [], "output_videos": [],
+            "success": bool(image_url),
+        }
+
+    # ── 4. Agentic Video Pipeline routing ─────────────────────────────────────
     # Fires only when: no file uploaded + user clearly asks for multi-scene video
     if not image_path and not audio_path and is_pipeline_intent(message):
         mode = (pipeline_mode or "manual").strip().lower()
@@ -145,10 +345,9 @@ async def api_chat(
             }
 
         clip_duration = scene_plan.pop("clip_duration", "5")
-        target_duration = scene_plan.pop("target_duration", None)
+        scene_plan.pop("target_duration", None)
         estimated_total = scene_plan.pop("estimated_total", None)
 
-        # Build the character consistency spec (shared by both modes)
         try:
             character_spec = await loop.run_in_executor(
                 executor,
@@ -160,31 +359,29 @@ async def api_chat(
             print(f"[Pipeline] Character spec generation failed, proceeding without: {exc}")
             character_spec = ""
 
-        await start_pipeline(
-            message, scene_plan, pipeline_id,
-            user_id="default_user",
-            clip_duration=clip_duration,
-            mode=mode,
-            character_spec=character_spec,
-        )
-
         n = len(scene_plan.get("scenes", []))
         duration_note = ""
         if estimated_total:
             if estimated_total >= 60:
-                mins = estimated_total // 60
-                secs = estimated_total % 60
-                duration_note = (
-                    f" (~{mins}m{secs}s estimated)"
-                    if secs else f" (~{mins} min estimated)"
-                )
+                mins, secs = divmod(estimated_total, 60)
+                duration_note = f" (~{mins}m{secs}s estimated)" if secs else f" (~{mins} min estimated)"
             else:
                 duration_note = f" (~{estimated_total}s estimated)"
 
+        ratio = _extract_ratio(message)
+
         if mode == "auto":
-            __import__("asyncio").create_task(
-                _run_auto_pipeline_safe(pipeline_id)
+            # AUTO: silently default to 16:9 if no ratio given
+            ratio = ratio or "16:9"
+            await start_pipeline(
+                message, scene_plan, pipeline_id,
+                user_id="default_user",
+                clip_duration=clip_duration,
+                mode=mode,
+                character_spec=character_spec,
+                aspect_ratio=ratio,
             )
+            __import__("asyncio").create_task(_run_auto_pipeline_safe(pipeline_id))
             return {
                 "session_id": session_id,
                 "response_text": (
@@ -198,21 +395,55 @@ async def api_chat(
                 "pipeline_id": pipeline_id,
                 "pipeline_mode": "auto",
             }
-        else:
-            __import__("asyncio").create_task(run_text_to_image_phase(pipeline_id))
+
+        # MANUAL mode
+        if not ratio:
+            # No ratio → ask and park the pipeline plan in pending state
+            session_manager.set_pending(session_id, {
+                "awaiting_ratio_for": "pipeline",
+                "pipeline_data": {
+                    "pipeline_id": pipeline_id,
+                    "original_prompt": message,
+                    "scene_plan": scene_plan,
+                    "mode": mode,
+                    "character_spec": character_spec,
+                    "clip_duration": clip_duration,
+                    "estimated_total": estimated_total,
+                },
+            })
             return {
                 "session_id": session_id,
                 "response_text": (
-                    f"Planning {n} scene{'s' if n != 1 else ''} for your video{duration_note}. "
-                    "Generating images now — I'll show them to you shortly for review."
+                    "What aspect ratio do you want for the image before generating "
+                    "the video? (1:1, 16:9, 9:16, 4:3, 3:4)"
                 ),
                 "output_images": [], "output_audios": [], "output_videos": [],
                 "success": True,
-                "pipeline_started": True,
-                "pipeline_id": pipeline_id,
-                "pipeline_mode": "manual",
+                "pipeline_started": False,
             }
-    # ─────────────────────────────────────────────────────────────────────────
+
+        # MANUAL mode with ratio present
+        await start_pipeline(
+            message, scene_plan, pipeline_id,
+            user_id="default_user",
+            clip_duration=clip_duration,
+            mode=mode,
+            character_spec=character_spec,
+            aspect_ratio=ratio,
+        )
+        __import__("asyncio").create_task(run_text_to_image_phase(pipeline_id))
+        return {
+            "session_id": session_id,
+            "response_text": (
+                f"Planning {n} scene{'s' if n != 1 else ''} for your video{duration_note}. "
+                "Generating images now — I'll show them to you shortly for review."
+            ),
+            "output_images": [], "output_audios": [], "output_videos": [],
+            "success": True,
+            "pipeline_started": True,
+            "pipeline_id": pipeline_id,
+            "pipeline_mode": "manual",
+        }
 
     def run_agent():
         return agent.process(
@@ -494,12 +725,18 @@ async def pipeline_regenerate_scene(pipeline_id: str, scene_id: int):
 
     character_spec = state.get("character_spec", "")
     pipeline_seed = state.get("pipeline_seed", -1)
+    aspect_ratio = state.get("aspect_ratio", "16:9")
+    regen_dims = RESOLUTION_MAP.get(aspect_ratio, RESOLUTION_MAP["16:9"])
 
     async def _regen():
         from modules.pipeline import _call_mcp_tool, parse_character_spec
         enriched_prompt = _apply_character_spec(scene["prompt"], character_spec)
         _, negative_prompt = parse_character_spec(character_spec)
-        tool_args = {"prompt": enriched_prompt}
+        tool_args = {
+            "prompt": enriched_prompt,
+            "height": regen_dims["height"],
+            "width": regen_dims["width"],
+        }
         if negative_prompt:
             tool_args["negative_prompt"] = negative_prompt
         if pipeline_seed >= 0:

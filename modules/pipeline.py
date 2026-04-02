@@ -20,7 +20,7 @@ from datetime import datetime
 from mcp import ClientSession
 from mcp.client.sse import sse_client
 
-from modules.config import KLING_DEFAULT_DURATION, MCP_SERVER_URL
+from modules.config import KLING_DEFAULT_DURATION, MCP_SERVER_URL, RESOLUTION_MAP
 from modules.paths import OUTPUT_DIR
 from modules.pipeline_memory import (
     load_state,
@@ -43,6 +43,7 @@ async def start_pipeline(
     clip_duration: str = "",
     mode: str = "manual",
     character_spec: str = "",
+    aspect_ratio: str = "16:9",
 ) -> dict:
     """Create initial pipeline state and persist to DB."""
     state = {
@@ -52,6 +53,7 @@ async def start_pipeline(
         "status": "pending",
         "mode": mode,
         "character_spec": character_spec,
+        "aspect_ratio": aspect_ratio,
         "pipeline_seed": random.randint(0, 2**31),
         "clip_duration": clip_duration or KLING_DEFAULT_DURATION,
         "created_at": datetime.utcnow().isoformat(),
@@ -86,12 +88,28 @@ async def _call_mcp_tool(tool_name: str, arguments: dict) -> dict:
 
 _NEGATIVE_RE = re.compile(r"^NEGATIVE:\s*(.+)", re.MULTILINE | re.IGNORECASE)
 
+MAX_NEGATIVE_TERMS = 30
+
+
+def _dedup_and_cap(csv_text: str, limit: int = MAX_NEGATIVE_TERMS) -> str:
+    """Deduplicate comma-separated terms and enforce a hard count cap."""
+    terms = [t.strip() for t in csv_text.split(",") if t.strip()]
+    seen: set[str] = set()
+    unique: list[str] = []
+    for t in terms:
+        key = t.lower()
+        if key not in seen:
+            seen.add(key)
+            unique.append(t)
+    return ", ".join(unique[:limit])
+
 
 def parse_character_spec(character_spec: str) -> tuple[str, str]:
     """
     Split a structured character spec into (visual_spec, negative_prompt).
     The NEGATIVE: line is extracted so it can be sent as a separate API param.
     Everything else is the visual spec that gets prepended to the scene prompt.
+    The negative prompt is deduplicated and capped to prevent LLM repetition.
     """
     if not character_spec:
         return "", ""
@@ -103,6 +121,9 @@ def parse_character_spec(character_spec: str) -> tuple[str, str]:
     else:
         negative_prompt = ""
         visual_spec = character_spec.strip()
+
+    if negative_prompt:
+        negative_prompt = _dedup_and_cap(negative_prompt)
 
     return visual_spec, negative_prompt
 
@@ -132,10 +153,16 @@ async def run_text_to_image_phase(pipeline_id: str) -> dict:
     character_spec = state.get("character_spec", "")
     pipeline_seed = state.get("pipeline_seed", -1)
     _, negative_prompt = parse_character_spec(character_spec)
+    aspect_ratio = state.get("aspect_ratio", "16:9")
+    dims = RESOLUTION_MAP.get(aspect_ratio, RESOLUTION_MAP["16:9"])
 
     async def generate_one(scene: dict) -> None:
         enriched_prompt = _apply_character_spec(scene["prompt"], character_spec)
-        tool_args = {"prompt": enriched_prompt}
+        tool_args = {
+            "prompt": enriched_prompt,
+            "height": dims["height"],
+            "width": dims["width"],
+        }
         if negative_prompt:
             tool_args["negative_prompt"] = negative_prompt
         if pipeline_seed >= 0:
@@ -235,6 +262,8 @@ async def run_auto_qa_phase(pipeline_id: str, max_retries: int = 2) -> dict:
     character_spec = state.get("character_spec", "")
     pipeline_seed = state.get("pipeline_seed", -1)
     _, negative_prompt = parse_character_spec(character_spec)
+    aspect_ratio = state.get("aspect_ratio", "16:9")
+    dims = RESOLUTION_MAP.get(aspect_ratio, RESOLUTION_MAP["16:9"])
 
     for attempt in range(max_retries):
         state = await load_state(pipeline_id)
@@ -251,7 +280,11 @@ async def run_auto_qa_phase(pipeline_id: str, max_retries: int = 2) -> dict:
 
         async def regenerate_one(scene: dict) -> None:
             enriched_prompt = _apply_character_spec(scene["prompt"], character_spec)
-            tool_args = {"prompt": enriched_prompt}
+            tool_args = {
+                "prompt": enriched_prompt,
+                "height": dims["height"],
+                "width": dims["width"],
+            }
             if negative_prompt:
                 tool_args["negative_prompt"] = negative_prompt
             if pipeline_seed >= 0:

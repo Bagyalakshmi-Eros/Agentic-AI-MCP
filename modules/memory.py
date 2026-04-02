@@ -76,6 +76,22 @@ class SessionManager:
         sessions.pop(session_id, None)
         _save(SESSION_FILE, sessions)
 
+    def get_pending(self, session_id: str) -> Optional[dict]:
+        s = self.get_session(session_id)
+        return s.get("pending") if s else None
+
+    def set_pending(self, session_id: str, data: dict) -> None:
+        sessions = _load(SESSION_FILE)
+        if session_id in sessions:
+            sessions[session_id]["pending"] = data
+            _save(SESSION_FILE, sessions)
+
+    def clear_pending(self, session_id: str) -> None:
+        sessions = _load(SESSION_FILE)
+        if session_id in sessions:
+            sessions[session_id].pop("pending", None)
+            _save(SESSION_FILE, sessions)
+
 
 class LongTermMemory:
     def record(self, user_id: str, category: str, value: str) -> None:

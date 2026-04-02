@@ -44,6 +44,7 @@ from modules.config import (
     KLING_SECRET_KEY,
     MCP_SERVER_HOST,
     MCP_SERVER_PORT,
+    RESOLUTION_MAP,
     SHAKTI_AUTH_TOKEN,
     TEXT2IMG_BASE_URL,
     TEXT2IMG_MODEL_NAME,
@@ -151,7 +152,9 @@ async def _poll_text2img_result(
                 timeout=10,
             ),
         )
-        resp.raise_for_status()
+        if resp.status_code != 200:
+            print(f"[text_to_image] Poll error {resp.status_code}: {resp.text[:200]}")
+            resp.raise_for_status()
         data = resp.json()
         status = data.get("status")
         print("[text_to_image] Status:", status)
@@ -173,11 +176,14 @@ async def text_to_image(
     prompt: str,
     negative_prompt: str = "",
     seed: int = -1,
+    height: int = 1280,
+    width: int = 1280,
 ) -> dict:
     print("\n[MCP Tool] text_to_image called")
     print(f"  prompt = {prompt!r}")
     print(f"  negative_prompt = {negative_prompt!r}")
     print(f"  seed = {seed!r}")
+    print(f"  height = {height}, width = {width}")
 
     if not prompt:
         return _error_dict("Prompt is required")
@@ -194,8 +200,8 @@ async def text_to_image(
         "num_inference_steps": 40,
         "guidance_scale": 1,
         "num_images_per_prompt": 2,
-        "height": 1024,
-        "width": 1024,
+        "height": height,
+        "width": width,
         "use_turbo": True,
         "output_type": "url",
     }

@@ -171,10 +171,14 @@ def _build_decompose_prompt(
         "\n"
         "Guidelines:\n"
         + scene_count_instruction +
-        "- Each prompt must be a detailed, cinematic, self-contained image description "
-        "suitable for AI image generation — describe what the camera sees.\n"
-        "- Focus on visual composition: subject, environment, lighting, camera angle, "
-        "mood, and color palette.\n"
+        "- Each prompt describes what the camera sees for that shot.\n"
+        "- Reference characters by name or role (e.g. 'the girl', 'the ghost', "
+        "'the baby') but do NOT describe their physical appearance, clothing, "
+        "hair, or facial features — character visuals are defined in a separate "
+        "spec and prepended automatically. Repeating appearance details will "
+        "cause conflicts and inconsistency.\n"
+        "- Focus ONLY on: action, pose, expression, spatial arrangement between "
+        "characters, environment/setting details, lighting, camera angle, and mood.\n"
         "- Do NOT include dialogue or voiceover text in the prompts.\n"
         "- Prompts should flow logically to form a coherent visual narrative.\n"
         "- Do NOT call any tool. Return only valid JSON."
@@ -390,8 +394,17 @@ async def _run_agent_loop(
             if memory_context:
                 system_content += f"\n\nUser history context: {memory_context}"
 
+            # Load prior conversation turns for context (memory)
+            prior_history = session_manager.get_history(session_id)
+            history_messages = [
+                {"role": msg["role"], "content": msg["content"]}
+                for msg in prior_history
+                if msg["role"] in ("user", "assistant") and msg.get("content")
+            ]
+
             messages = [
                 {"role": "system", "content": system_content},
+                *history_messages,
                 _build_user_message(
                     user_prompt, image_path=image_path, audio_path=audio_path
                 ),

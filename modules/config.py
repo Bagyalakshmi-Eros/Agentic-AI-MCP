@@ -53,6 +53,17 @@ EDIT_OUTPUT_TYPE = "url"  # "url" or "base64"
 EDIT_POLL_TIMEOUT = 300  # seconds
 EDIT_POLL_INTERVAL = 2  # seconds
 
+# ── Aspect Ratio Resolution Map ───────────────────────────────────────────────
+RESOLUTION_MAP = {
+    "1:1":  {"height": 1280, "width": 1280},
+    "16:9": {"height": 928,  "width": 1664},
+    "9:16": {"height": 1664, "width": 928},
+    "4:3":  {"height": 1056, "width": 1408},
+    "3:4":  {"height": 1408, "width": 1056},
+    "3:2":  {"height": 1024, "width": 1536},
+    "2:3":  {"height": 1536, "width": 1024},
+}
+
 # ── Local Reasoning LLM ───────────────────────────────────────────────────────
 # Text-only orchestrator model (tool selection + argument extraction).
 REASONING_MODEL_ID = "Qwen/Qwen2.5-32B-Instruct"
