@@ -1107,6 +1107,72 @@ a {
 }
 .btn-scene-regen:hover { background: var(--border); }
 
+.btn-scene-edit {
+  flex: 1;
+  background: var(--surface2);
+  color: var(--text-sub);
+  border: 1px solid var(--border2);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.btn-scene-edit:hover { background: var(--border); }
+
+.scene-edit-box {
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--border);
+}
+.scene-edit-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--surface2);
+  color: var(--text);
+  border: 1px solid var(--border2);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 12px;
+  resize: vertical;
+  font-family: inherit;
+}
+.scene-edit-input:focus { outline: none; border-color: var(--accent); }
+.scene-edit-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+.btn-edit-submit {
+  flex: 1;
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: opacity 0.15s;
+}
+.btn-edit-submit:hover { opacity: 0.85; }
+.btn-edit-cancel {
+  flex: 1;
+  background: var(--surface2);
+  color: var(--text-sub);
+  border: 1px solid var(--border2);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.btn-edit-cancel:hover { background: var(--border); }
+.scene-edit-loading {
+  color: var(--text-sub);
+  font-size: 12px;
+  padding: 4px 0;
+  font-style: italic;
+}
+
 .scene-failed { border-color: #f87171; }
 .scene-fail-msg {
   color: #f87171;

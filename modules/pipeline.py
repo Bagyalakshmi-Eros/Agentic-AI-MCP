@@ -4,7 +4,7 @@ Agentic Video Pipeline — phase controllers.
 Flow:
   start_pipeline()           → create initial state in DB
   run_text_to_image_phase()  → call text_to_image MCP tool per scene (parallel)
-  run_image_to_video_phase() → call image_to_video MCP tool per approved scene (sequential)
+  run_image_to_video_phase() → call image_to_video MCP tool per approved scene (parallel)
   merge_clips()              → ffmpeg concat → final video
 """
 from __future__ import annotations
@@ -192,7 +192,7 @@ async def run_text_to_image_phase(pipeline_id: str) -> dict:
 
 async def run_image_to_video_phase(pipeline_id: str, approved_ids: list) -> dict:
     """
-    Call image_to_video for each approved scene SEQUENTIALLY (API rate limits).
+    Call image_to_video for every approved scene in parallel.
     Retries once on timeout. Sets pipeline status to 'clips_ready' when done.
     """
     state = await load_state(pipeline_id)
@@ -203,11 +203,12 @@ async def run_image_to_video_phase(pipeline_id: str, approved_ids: list) -> dict
     approved_scenes = [s for s in state["scenes"] if s["id"] in approved_ids]
 
     clip_duration = state.get("clip_duration") or KLING_DEFAULT_DURATION
-    print(f"[Pipeline] Using clip_duration={clip_duration}s for {len(approved_scenes)} scenes")
+    print(f"[Pipeline] Using clip_duration={clip_duration}s for {len(approved_scenes)} scenes (parallel)")
 
-    for scene in approved_scenes:
+    async def convert_one(scene: dict) -> None:
         succeeded = False
-        for attempt in range(2):  # retry once on failure/timeout
+        last_error = "unknown"
+        for attempt in range(2):
             try:
                 result = await asyncio.wait_for(
                     _call_mcp_tool("image_to_video", {
@@ -233,8 +234,7 @@ async def run_image_to_video_phase(pipeline_id: str, approved_ids: list) -> dict
                     "status": "failed",
                     "error": str(exc),
                 })
-                succeeded = True  # don't retry non-timeout exceptions
-                break
+                return
 
         if not succeeded:
             await update_scene(pipeline_id, scene["id"], {
@@ -242,6 +242,7 @@ async def run_image_to_video_phase(pipeline_id: str, approved_ids: list) -> dict
                 "error": last_error,
             })
 
+    await asyncio.gather(*[convert_one(s) for s in approved_scenes])
     await update_pipeline_status(pipeline_id, "clips_ready")
     return await load_state(pipeline_id)
 

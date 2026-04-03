@@ -26,6 +26,8 @@ from modules.config import (
     EDIT_TRUE_CFG_SCALE,
     EDIT_USE_FAST_MODE,
     EDIT_WIDTH,
+    QWEN_IMAGE_EDIT_BASE_URL,
+    QWEN_IMAGE_EDIT_MODEL_NAME,
     SCENE_SWAP_BASE_URL,
     SCENE_SWAP_MODEL_NAME,
     SHAKTI_AUTH_TOKEN,
@@ -220,5 +222,105 @@ def call_image_edit_api(image_path: str, prompt: str, operation: str = "colorize
 
     saved_path = _save_output_image(image_data, operation)
     print(f"  [Done] Saved to: {saved_path}")
+    return saved_path
+
+
+def call_scene_edit_api(image_path: str, prompt: str) -> str:
+    """
+    Call the Qwen Image Edit API to apply a user-described edit to a scene image.
+
+    Returns an absolute local file path to the edited image.
+    """
+    print(f"\n[QwenSceneEdit] Starting scene edit task...")
+    print(f"  Image : {image_path}")
+    print(f"  Prompt: {prompt[:80]}...")
+
+    submit_url = QWEN_IMAGE_EDIT_BASE_URL.rstrip("/") + "/submit"
+    poll_url = QWEN_IMAGE_EDIT_BASE_URL.rstrip("/") + "/task-result"
+
+    image_b64 = image_to_base64(image_path)
+    request_id = str(uuid.uuid4())
+
+    payload = {
+        "name": QWEN_IMAGE_EDIT_MODEL_NAME,
+        "input_data": {
+            "prompt": prompt,
+            "images": image_b64,
+            "request_id": request_id,
+            "num_images_per_prompt": 1,
+            "num_inference_steps": EDIT_NUM_STEPS,
+            "guidance_scale": EDIT_GUIDANCE_SCALE,
+            "true_cfg_scale": EDIT_TRUE_CFG_SCALE,
+            "use_fast_mode": EDIT_USE_FAST_MODE,
+            "height": EDIT_HEIGHT,
+            "width": EDIT_WIDTH,
+            "seed": -1,
+            "negative_prompt": "",
+            "output_type": EDIT_OUTPUT_TYPE,
+        },
+    }
+
+    try:
+        submit_resp = requests.post(submit_url, headers=HEADERS, json=payload, timeout=30)
+        submit_resp.raise_for_status()
+    except requests.exceptions.ConnectionError as e:
+        raise ConnectionError(
+            f"Cannot reach Qwen edit API at {submit_url}. "
+            "Check your internet connection or API URL."
+        ) from e
+
+    submit_data = submit_resp.json()
+    correlation_id = submit_data.get("correlation_id") or submit_data.get("request_id")
+    print(f"  [Submit] OK — correlation_id={correlation_id}")
+    if not correlation_id:
+        raise RuntimeError(f"No correlation_id in submit response: {submit_data}")
+
+    result = _poll_result(poll_url, correlation_id)
+
+    output = (
+        result.get("output")
+        or result.get("output_data")
+        or result.get("result")
+        or result.get("data")
+        or {}
+    )
+    if isinstance(output, list):
+        output = {"images": output} if output else {}
+
+    images = (
+        output.get("images")
+        or output.get("image")
+        or output.get("output_images")
+        or output.get("urls")
+        or output.get("output_image")
+        or output.get("image_url")
+        or []
+    )
+    if isinstance(images, str):
+        images = [images]
+    if not images and isinstance(result.get("image"), str):
+        images = [result["image"]]
+    if not images and isinstance(result.get("output_image"), str):
+        images = [result["output_image"]]
+    if not images and isinstance(result.get("url"), str):
+        images = [result["url"]]
+
+    if not images:
+        raise RuntimeError(f"No images in scene edit result. Keys: {list(result.keys())}")
+
+    image_data = images[0]
+    if isinstance(image_data, dict):
+        image_data = (
+            image_data.get("url")
+            or image_data.get("base64")
+            or image_data.get("data")
+            or image_data.get("image")
+            or ""
+        )
+    if not image_data:
+        raise RuntimeError(f"First image entry empty. Result: {result}")
+
+    saved_path = _save_output_image(image_data, "scene_edit")
+    print(f"  [Done] Saved edited scene to: {saved_path}")
     return saved_path
 

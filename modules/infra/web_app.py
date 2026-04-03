@@ -764,6 +764,50 @@ async def pipeline_regenerate_scene(pipeline_id: str, scene_id: int):
     return {"message": f"Regenerating scene {scene_id}..."}
 
 
+@app.post("/pipeline/{pipeline_id}/edit/{scene_id}")
+async def pipeline_edit_scene(pipeline_id: str, scene_id: int, request: Request):
+    """
+    Apply a user-described edit to a single scene image using the Qwen Image Edit API.
+    The edited image replaces the original in the pipeline state and is returned as a URL.
+    """
+    body = await request.json()
+    edit_prompt = (body.get("edit_prompt") or "").strip()
+    if not edit_prompt:
+        return JSONResponse({"error": "edit_prompt is required"}, status_code=400)
+
+    state = await load_state(pipeline_id)
+    if not state:
+        return JSONResponse({"error": "Pipeline not found"}, status_code=404)
+
+    scene = next((s for s in state["scenes"] if s["id"] == scene_id), None)
+    if not scene:
+        return JSONResponse({"error": "Scene not found"}, status_code=404)
+
+    image_path = scene.get("image_path")
+    if not image_path or not os.path.isfile(image_path):
+        return JSONResponse({"error": "Scene image not available for editing"}, status_code=400)
+
+    def _edit():
+        from modules.infra.qwen_api_client import call_scene_edit_api
+        return call_scene_edit_api(image_path, edit_prompt)
+
+    try:
+        loop = __import__("asyncio").get_event_loop()
+        new_image_path = await loop.run_in_executor(executor, _edit)
+    except Exception as exc:
+        return JSONResponse({"success": False, "error": str(exc)}, status_code=500)
+
+    await update_scene(pipeline_id, scene_id, {
+        "image_path": new_image_path,
+        "status": "generated",
+        "error": None,
+    })
+
+    rel = os.path.relpath(new_image_path, str(OUTPUT_DIR.resolve()))
+    image_url = f"/api/output?file={rel}"
+    return {"success": True, "image_url": image_url}
+
+
 @app.get("/pipeline/history/{user_id}")
 async def user_pipeline_history(user_id: str, limit: int = 10):
     """Return past completed pipelines for a user (from pipeline_history table)."""

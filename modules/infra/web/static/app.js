@@ -784,6 +784,25 @@ function renderAutoProgress(message) {
   scrollBottom();
 }
 
+function buildSceneCardHTML(sceneId, imageUrl, promptText) {
+  return (
+    '<img src="' + imageUrl + '" alt="Scene ' + sceneId + '" />' +
+    '<p class="scene-prompt">' + escapeHtml(promptText) + '</p>' +
+    '<div class="scene-actions">' +
+    '<button class="btn-approve" onclick="toggleApprove(' + sceneId + ', this)">Approve</button>' +
+    '<button class="btn-scene-regen" onclick="regenerateScene(' + sceneId + ')">Regenerate</button>' +
+    '<button class="btn-scene-edit" onclick="showEditInput(' + sceneId + ')">Edit</button>' +
+    '</div>' +
+    '<div class="scene-edit-box" id="edit-box-' + sceneId + '" style="display:none;">' +
+    '<textarea class="scene-edit-input" id="edit-input-' + sceneId + '" placeholder="Describe your edit (e.g. change the shoe color to pink for the man)" rows="2"></textarea>' +
+    '<div class="scene-edit-actions">' +
+    '<button class="btn-edit-submit" onclick="submitSceneEdit(' + sceneId + ')">Apply Edit</button>' +
+    '<button class="btn-edit-cancel" onclick="cancelEditInput(' + sceneId + ')">Cancel</button>' +
+    '</div>' +
+    '</div>'
+  );
+}
+
 function renderReviewPanel(state) {
   pipeline.approvedSet = new Set();
   var panel = getPipelinePanel();
@@ -791,7 +810,7 @@ function renderReviewPanel(state) {
   var cards = state.scenes.map(function(scene) {
     if (scene.status === 'failed') {
       return (
-        '<div class="scene-card scene-failed" id="scene-card-' + scene.id + '">' +
+        '<div class="scene-card scene-failed" id="scene-card-' + scene.id + '" data-prompt="' + escapeHtml(scene.prompt) + '">' +
         '<div class="scene-fail-msg">Image generation failed.<br/>' +
         '<button class="btn-scene-regen" onclick="regenerateScene(' + scene.id + ')">Retry</button>' +
         '</div>' +
@@ -800,13 +819,8 @@ function renderReviewPanel(state) {
       );
     }
     return (
-      '<div class="scene-card" id="scene-card-' + scene.id + '">' +
-      '<img src="' + scene.image_url + '" alt="Scene ' + scene.id + '" />' +
-      '<p class="scene-prompt">' + escapeHtml(scene.prompt) + '</p>' +
-      '<div class="scene-actions">' +
-      '<button class="btn-approve" onclick="toggleApprove(' + scene.id + ', this)">Approve</button>' +
-      '<button class="btn-scene-regen" onclick="regenerateScene(' + scene.id + ')">Regenerate</button>' +
-      '</div>' +
+      '<div class="scene-card" id="scene-card-' + scene.id + '" data-prompt="' + escapeHtml(scene.prompt) + '">' +
+      buildSceneCardHTML(scene.id, scene.image_url, scene.prompt) +
       '</div>'
     );
   }).join('');
@@ -903,13 +917,9 @@ async function regenerateScene(sceneId) {
         var card2 = document.getElementById('scene-card-' + sceneId);
         if (card2) {
           card2.className = 'scene-card';
-          card2.innerHTML =
-            '<img src="' + scene.image_url + '" alt="Scene ' + sceneId + '" />' +
-            '<p class="scene-prompt">' + escapeHtml(scene.prompt) + '</p>' +
-            '<div class="scene-actions">' +
-            '<button class="btn-approve" onclick="toggleApprove(' + sceneId + ', this)">Approve</button>' +
-            '<button class="btn-scene-regen" onclick="regenerateScene(' + sceneId + ')">Regenerate</button>' +
-            '</div>';
+          var promptText = card2.dataset.prompt || scene.prompt || '';
+          card2.setAttribute('data-prompt', escapeHtml(promptText));
+          card2.innerHTML = buildSceneCardHTML(sceneId, scene.image_url, promptText);
         }
       } else if (scene.status === 'failed') {
         clearInterval(checkTimer);
@@ -927,6 +937,54 @@ async function regenerateScene(sceneId) {
       console.error('[Pipeline] regen poll error:', err);
     }
   }, 2000);
+}
+
+function showEditInput(sceneId) {
+  var box = document.getElementById('edit-box-' + sceneId);
+  if (box) {
+    box.style.display = 'block';
+    var input = document.getElementById('edit-input-' + sceneId);
+    if (input) input.focus();
+  }
+}
+
+function cancelEditInput(sceneId) {
+  var box = document.getElementById('edit-box-' + sceneId);
+  if (box) box.style.display = 'none';
+}
+
+async function submitSceneEdit(sceneId) {
+  var inputEl = document.getElementById('edit-input-' + sceneId);
+  var editPrompt = inputEl ? inputEl.value.trim() : '';
+  if (!editPrompt) return;
+
+  var box = document.getElementById('edit-box-' + sceneId);
+  if (box) box.innerHTML = '<div class="scene-edit-loading">Applying edit\u2026 this may take a moment.</div>';
+
+  try {
+    var res = await fetch('/pipeline/' + pipeline.id + '/edit/' + sceneId, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ edit_prompt: editPrompt }),
+    });
+    var data = await res.json();
+    if (!res.ok || !data.success) {
+      var errBox = document.getElementById('edit-box-' + sceneId);
+      if (errBox) errBox.innerHTML = '<div class="scene-fail-msg">' + escapeHtml(data.error || 'Edit failed') + '</div>';
+      return;
+    }
+    var card = document.getElementById('scene-card-' + sceneId);
+    if (card) {
+      var promptText = card.dataset.prompt || '';
+      card.className = 'scene-card';
+      // Remove previous approval if any
+      pipeline.approvedSet.delete(sceneId);
+      card.innerHTML = buildSceneCardHTML(sceneId, data.image_url, promptText);
+    }
+  } catch (err) {
+    var errBox2 = document.getElementById('edit-box-' + sceneId);
+    if (errBox2) errBox2.innerHTML = '<div class="scene-fail-msg">Error: ' + escapeHtml(err.message) + '</div>';
+  }
 }
 
 function renderFinalVideo(state) {

@@ -29,6 +29,10 @@ COLORIZE_MODEL_NAME = "colorize-23852426-be61-441c-95f3-922f336c85da"
 SCENE_SWAP_BASE_URL = "https://backgroun443t-proxy.shaktistudio.shakticloud.ai"
 SCENE_SWAP_MODEL_NAME = "background-change-3972bc79-9588-466f-96cc-4544cd7872c3"
 
+# Scene-card image edit tool (Qwen Image Edit)
+QWEN_IMAGE_EDIT_BASE_URL = "https://pvv7qvxarf-proxy.shaktistudio.shakticloud.ai"
+QWEN_IMAGE_EDIT_MODEL_NAME = "qwen-image-edit-af45075a-ff67-4c71-8c6e-8a805cd6abfb"
+
 # Text-to-image generation tool (prompt-only)
 TEXT2IMG_BASE_URL = "https://qwenimaglh26-proxy.shaktistudio.shakticloud.ai"
 TEXT2IMG_MODEL_NAME = "qwen-image-clone-d3b50933-67b6-4ccc-89c3-10e45ab94174"
