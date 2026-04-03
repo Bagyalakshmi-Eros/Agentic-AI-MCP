@@ -22,7 +22,7 @@ from modules.agent import (
     decompose_into_scenes,
     is_pipeline_intent,
 )
-from modules.config import RESOLUTION_MAP, WEB_HOST, WEB_PORT
+from modules.config import KLING_DEFAULT_DURATION, RESOLUTION_MAP, WEB_HOST, WEB_PORT
 from modules.memory import session_manager
 from modules.paths import OUTPUT_DIR, UPLOAD_DIR
 from modules.pipeline import (
@@ -30,6 +30,7 @@ from modules.pipeline import (
     _call_mcp_tool,
     generate_pipeline_id,
     merge_clips,
+    merge_approved_clips,
     run_full_auto_pipeline,
     run_image_to_video_phase,
     run_text_to_image_phase,
@@ -689,16 +690,15 @@ async def pipeline_approve(pipeline_id: str, request: Request):
     if not state:
         return JSONResponse({"error": "Pipeline not found"}, status_code=404)
 
-    async def _run_video_and_merge():
+    async def _run_video_phase():
         try:
             await run_image_to_video_phase(pipeline_id, approved_ids)
-            await merge_clips(pipeline_id)
         except Exception as exc:
-            print(f"[Pipeline] Video/merge error for {pipeline_id}: {exc}")
+            print(f"[Pipeline] Video phase error for {pipeline_id}: {exc}")
             from modules.pipeline_memory import update_pipeline_status
             await update_pipeline_status(pipeline_id, "failed")
 
-    __import__("asyncio").create_task(_run_video_and_merge())
+    __import__("asyncio").create_task(_run_video_phase())
 
     skipped = len(state["scenes"]) - len(approved_ids)
     return {
@@ -806,6 +806,114 @@ async def pipeline_edit_scene(pipeline_id: str, scene_id: int, request: Request)
     rel = os.path.relpath(new_image_path, str(OUTPUT_DIR.resolve()))
     image_url = f"/api/output?file={rel}"
     return {"success": True, "image_url": image_url}
+
+
+@app.post("/pipeline/{pipeline_id}/regenerate-clip/{scene_id}")
+async def pipeline_regenerate_clip(pipeline_id: str, scene_id: int, request: Request):
+    """
+    Re-run image_to_video for a single clip.
+    Optional body: { "instruction": "make it daytime" }
+    If instruction is provided the LLM merges it with the original scene prompt
+    before sending to Kling, so the user's intent is honoured precisely.
+    """
+    body = {}
+    try:
+        body = await request.json()
+    except Exception:
+        pass
+    instruction = (body.get("instruction") or "").strip()
+
+    state = await load_state(pipeline_id)
+    if not state:
+        return JSONResponse({"error": "Pipeline not found"}, status_code=404)
+
+    scene = next((s for s in state["scenes"] if s["id"] == scene_id), None)
+    if not scene:
+        return JSONResponse({"error": "Scene not found"}, status_code=404)
+
+    image_path = scene.get("image_path")
+    if not image_path or not os.path.isfile(image_path):
+        return JSONResponse({"error": "Scene image not available for clip regeneration"}, status_code=400)
+
+    clip_duration = state.get("clip_duration") or KLING_DEFAULT_DURATION
+    original_prompt = scene["prompt"]
+
+    # If the user gave an instruction, refine the prompt via LLM (blocking call → executor).
+    if instruction:
+        def _refine():
+            from modules.agent import refine_clip_prompt
+            return refine_clip_prompt(original_prompt, instruction)
+        try:
+            final_prompt = await __import__("asyncio").get_event_loop().run_in_executor(
+                executor, _refine
+            )
+        except Exception as exc:
+            print(f"[Pipeline] Prompt refinement failed, using original: {exc}")
+            final_prompt = original_prompt
+    else:
+        final_prompt = original_prompt
+
+    # Mark the scene as regenerating so the frontend can show the loading state.
+    await update_scene(pipeline_id, scene_id, {"status": "regenerating", "error": None})
+
+    async def _regen_clip():
+        try:
+            result = await __import__("asyncio").wait_for(
+                _call_mcp_tool("image_to_video", {
+                    "prompt": final_prompt,
+                    "image_path": image_path,
+                    "duration": clip_duration,
+                    "scene_number": scene_id,
+                }),
+                timeout=660.0,
+            )
+            if result.get("success") and result.get("output_path"):
+                await update_scene(pipeline_id, scene_id, {
+                    "clip_path": result["output_path"],
+                    "status": "clip_ready",
+                    "error": None,
+                })
+            else:
+                await update_scene(pipeline_id, scene_id, {
+                    "status": "failed",
+                    "error": result.get("error", "Clip regeneration failed"),
+                })
+        except Exception as exc:
+            await update_scene(pipeline_id, scene_id, {
+                "status": "failed",
+                "error": str(exc),
+            })
+
+    __import__("asyncio").create_task(_regen_clip())
+    return {"message": f"Regenerating clip for scene {scene_id}..."}
+
+
+@app.post("/pipeline/{pipeline_id}/approve-clips")
+async def pipeline_approve_clips(pipeline_id: str, request: Request):
+    """
+    User approves clips after the clip review step.
+    Merges only the approved clips (in scene order) into the final video.
+    """
+    body = await request.json()
+    approved_scene_ids = body.get("approved_scene_ids", [])
+
+    if not approved_scene_ids:
+        return JSONResponse({"error": "No clips approved"}, status_code=400)
+
+    state = await load_state(pipeline_id)
+    if not state:
+        return JSONResponse({"error": "Pipeline not found"}, status_code=404)
+
+    async def _merge():
+        try:
+            await merge_approved_clips(pipeline_id, approved_scene_ids)
+        except Exception as exc:
+            print(f"[Pipeline] Clip merge error for {pipeline_id}: {exc}")
+            from modules.pipeline_memory import update_pipeline_status
+            await update_pipeline_status(pipeline_id, "failed")
+
+    __import__("asyncio").create_task(_merge())
+    return {"message": "Merging approved clips into final video..."}
 
 
 @app.get("/pipeline/history/{user_id}")

@@ -225,15 +225,37 @@ def call_image_edit_api(image_path: str, prompt: str, operation: str = "colorize
     return saved_path
 
 
+def _get_image_dimensions(image_path: str) -> tuple[int, int]:
+    """Return (width, height) of an image file."""
+    with Image.open(image_path) as img:
+        return img.size  # (width, height)
+
+
+def _resize_to_exact(saved_path: str, target_width: int, target_height: int) -> None:
+    """Resize the image at saved_path in-place to (target_width, target_height)."""
+    with Image.open(saved_path) as img:
+        if img.size == (target_width, target_height):
+            return
+        resized = img.convert("RGB").resize(
+            (target_width, target_height), Image.LANCZOS
+        )
+        resized.save(saved_path, format="PNG")
+
+
 def call_scene_edit_api(image_path: str, prompt: str) -> str:
     """
     Call the Qwen Image Edit API to apply a user-described edit to a scene image.
+    The output is always resized back to the original image's exact dimensions so
+    the aspect ratio is preserved regardless of what the API returns.
 
     Returns an absolute local file path to the edited image.
     """
     print(f"\n[QwenSceneEdit] Starting scene edit task...")
     print(f"  Image : {image_path}")
     print(f"  Prompt: {prompt[:80]}...")
+
+    orig_width, orig_height = _get_image_dimensions(image_path)
+    print(f"  Original dimensions: {orig_width}x{orig_height}")
 
     submit_url = QWEN_IMAGE_EDIT_BASE_URL.rstrip("/") + "/submit"
     poll_url = QWEN_IMAGE_EDIT_BASE_URL.rstrip("/") + "/task-result"
@@ -252,8 +274,8 @@ def call_scene_edit_api(image_path: str, prompt: str) -> str:
             "guidance_scale": EDIT_GUIDANCE_SCALE,
             "true_cfg_scale": EDIT_TRUE_CFG_SCALE,
             "use_fast_mode": EDIT_USE_FAST_MODE,
-            "height": EDIT_HEIGHT,
-            "width": EDIT_WIDTH,
+            "height": orig_height,
+            "width": orig_width,
             "seed": -1,
             "negative_prompt": "",
             "output_type": EDIT_OUTPUT_TYPE,
@@ -321,6 +343,7 @@ def call_scene_edit_api(image_path: str, prompt: str) -> str:
         raise RuntimeError(f"First image entry empty. Result: {result}")
 
     saved_path = _save_output_image(image_data, "scene_edit")
-    print(f"  [Done] Saved edited scene to: {saved_path}")
+    _resize_to_exact(saved_path, orig_width, orig_height)
+    print(f"  [Done] Saved edited scene to: {saved_path} ({orig_width}x{orig_height})")
     return saved_path
 

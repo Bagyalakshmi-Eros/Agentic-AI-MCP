@@ -333,6 +333,7 @@ async def image_to_video(
     duration: str = KLING_DEFAULT_DURATION,
     mode: str = KLING_DEFAULT_MODE,
     sound: str = KLING_DEFAULT_SOUND,
+    scene_number: int = -1,
 ) -> dict:
     """Create a video from an input image using Kling AI."""
     print("\n[MCP Tool] image_to_video called")
@@ -407,7 +408,10 @@ async def image_to_video(
         resp_video.raise_for_status()
 
         _ensure_output_dir()
-        out_path = OUTPUT_DIR / f"image2video_{int(time.time())}.mp4"
+        if scene_number >= 0:
+            out_path = OUTPUT_DIR / f"scene_{scene_number}_{int(time.time())}.mp4"
+        else:
+            out_path = OUTPUT_DIR / f"image2video_{int(time.time())}.mp4"
         out_path.write_bytes(resp_video.content)
 
         return {

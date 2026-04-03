@@ -3,21 +3,26 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-  <title>Creator Agent — AI Automation</title>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@300;400;500;600&family=Syne:wght@600;700;800&display=swap" rel="stylesheet"/>
+  <title>Eros Universe — Creator Agent</title>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Syne:wght@600;700;800&display=swap" rel="stylesheet"/>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
+  <!-- THREE.JS ANIMATED BACKGROUND -->
+  <canvas id="canvas-background"></canvas>
+  <div class="mesh-gradient"></div>
+
+  <!-- TOAST CONTAINER -->
+  <div class="toast-container" id="toastContainer"></div>
+
   <!-- SIDEBAR -->
   <aside class="sidebar" aria-label="Sidebar navigation">
     <div class="sidebar-top">
       <div class="logo">
-        <div class="logo-icon">
-          <svg viewBox="0 0 24 24"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
-        </div>
+        <img src="/static/img/logo.png" alt="Eros Universe" class="logo-img" />
         <div>
-          <div class="logo-text">Creator Agent</div>
-          <div class="logo-sub">AI Automation</div>
+          <div class="logo-text">Eros Universe</div>
+          <div class="logo-sub">Creator Agent</div>
         </div>
       </div>
       <button class="new-chat-btn" onclick="newChat()" type="button">
@@ -100,12 +105,7 @@
   <main class="main" aria-label="Chat main area">
     <!-- TOPBAR -->
     <div class="topbar">
-      <div>
-        <button class="model-badge" type="button">
-          <div class="model-dot"></div>
-          Qwen2.5‑VL‑7B
-        </button>
-      </div>
+      <div></div>
       <div class="topbar-actions">
         <button class="icon-btn" title="Clear chat" type="button" onclick="clearChat()">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -128,7 +128,7 @@
           <svg viewBox="0 0 24 24"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>
         </div>
         <h1>What can I create for you?</h1>
-        <p>Upload an image, audio clip, or describe what you need — I’ll handle the rest using our AI tools.</p>
+        <p>Upload an image, audio clip, or describe what you need — I'll handle the rest using our AI tools.</p>
         <div class="capability-chips">
           <button class="chip" type="button" onclick="quickPrompt('Change the background of my photo to a beach at sunset')">
             <span class="chip-icon">🌄</span> Background Swap
@@ -208,19 +208,13 @@
           </button>
         </div>
 
-        <div class="input-footer">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0110 0v4"/>
-          </svg>
-          Eros AI processes your files locally. Nothing is shared externally.
-        </div>
       </div>
 
       <input type="file" id="file-input" accept="image/*,audio/*" multiple onchange="handleFiles(this.files)" />
     </section>
   </main>
 
-  <script src="/static/app.js?v=pipeline-v1"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="/static/app.js?v=eros-theme"></script>
 </body>
 </html>
-

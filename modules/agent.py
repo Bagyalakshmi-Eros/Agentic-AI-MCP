@@ -344,6 +344,41 @@ def qa_check_scenes(character_spec: str, scenes: list) -> list[int]:
     return []
 
 
+_CLIP_PROMPT_REFINE_SYSTEM = (
+    "You are a video prompt engineer for the Kling AI model. "
+    "You will receive an original video scene prompt and a user instruction describing what to change. "
+    "Merge them into a single, clean, complete video generation prompt.\n\n"
+    "Rules:\n"
+    "- Incorporate the user's instruction naturally into the original prompt\n"
+    "- Keep the core scene intent, setting, and characters from the original\n"
+    "- Output ONLY the final merged prompt — no explanation, no preamble, no quotes\n"
+    "- Write a single descriptive paragraph ready to send directly to Kling"
+)
+
+
+def refine_clip_prompt(original_prompt: str, instruction: str) -> str:
+    """
+    Merge an original scene prompt with a user instruction into one refined
+    Kling-ready video generation prompt.  Returns original_prompt unchanged
+    if the LLM returns an empty response.
+    """
+    user_content = (
+        f"ORIGINAL SCENE PROMPT:\n{original_prompt}\n\n"
+        f"USER INSTRUCTION:\n{instruction}"
+    )
+    messages = [
+        {"role": "system", "content": _CLIP_PROMPT_REFINE_SYSTEM},
+        {"role": "user", "content": user_content},
+    ]
+    response = run_qwen_inference(messages, [])
+    refined = (response.get("text") or "").strip()
+    refined = refined.replace("<|im_end|>", "").replace("<|endoftext|>", "").strip()
+    if not refined:
+        return original_prompt
+    print(f"[Pipeline] Refined clip prompt ({len(refined)} chars): {refined[:120]}...")
+    return refined
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 
 

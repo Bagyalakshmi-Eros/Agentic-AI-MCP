@@ -242,6 +242,22 @@ function scrollBottom() {
   setTimeout(() => { area.scrollTop = area.scrollHeight; }, 40);
 }
 
+function _generatingHTML(text) {
+  return '<div class="generating-indicator">' +
+    '<div class="generating-spinner"></div>' +
+    '<span class="generating-text">' + (text || 'Generating') +
+    '<span class="generating-dots"><span></span><span></span><span></span></span>' +
+    '</span></div>';
+}
+
+function _pipelineLoadingHTML(text) {
+  return '<div class="pipeline-loading-indicator">' +
+    '<div class="pipeline-spinner"></div>' +
+    '<div class="pipeline-loading-text">' + (text || 'Processing') +
+    '<span class="generating-dots"><span></span><span></span><span></span></span>' +
+    '</div></div>';
+}
+
 async function sendMessage() {
   const input = document.getElementById('chat-input');
   const text = input.value.trim();
@@ -293,6 +309,8 @@ async function sendMessage() {
   var modeToggle = document.getElementById('pipeline-mode-toggle');
   if (modeToggle) modeToggle.classList.remove('visible');
 
+  var typingRef = addMessage('bot', _generatingHTML('Processing your request'));
+
   const formData = new FormData();
   formData.append('message', text || '(file attached)');
   if (state.sessionId) formData.append('session_id', state.sessionId);
@@ -303,28 +321,35 @@ async function sendMessage() {
     const res = await fetch('/api/chat', { method: 'POST', body: formData });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      addMessage('bot', 'Error: ' + (data.detail || res.statusText));
+      typingRef.bubbleEl.innerHTML = 'Error: ' + (data.detail || res.statusText);
       return;
     }
     state.sessionId = data.session_id || state.sessionId;
     if (data.face_swap_start) {
+      if (typingRef.bubbleEl.parentElement) typingRef.bubbleEl.parentElement.parentElement.remove();
       startFaceSwap(data.response_text);
       return;
     }
     if (data.pipeline_started && data.pipeline_id) {
+      if (typingRef.bubbleEl.parentElement) typingRef.bubbleEl.parentElement.parentElement.remove();
       onPipelineStarted(data.pipeline_id, data.response_text, data.pipeline_mode || state.pipelineMode);
       return;
     }
     const firstImage = data.output_images && data.output_images[0];
     const firstAudio = data.output_audios && data.output_audios[0];
     const firstVideo = data.output_videos && data.output_videos[0];
-    const extras = {};
-    if (firstImage) extras.resultImage = firstImage;
-    if (firstAudio) extras.resultAudio = firstAudio;
-    if (firstVideo) extras.resultVideo = firstVideo;
-    addMessage('bot', data.response_text || 'Done.', extras);
+    if (firstImage || firstAudio || firstVideo) {
+      if (typingRef.bubbleEl.parentElement) typingRef.bubbleEl.parentElement.parentElement.remove();
+      const extras = {};
+      if (firstImage) extras.resultImage = firstImage;
+      if (firstAudio) extras.resultAudio = firstAudio;
+      if (firstVideo) extras.resultVideo = firstVideo;
+      addMessage('bot', data.response_text || 'Done.', extras);
+    } else {
+      typingRef.bubbleEl.innerHTML = data.response_text || 'Done.';
+    }
   } catch (err) {
-    addMessage('bot', 'Error: ' + (err.message || 'Network error'));
+    typingRef.bubbleEl.innerHTML = 'Error: ' + (err.message || 'Network error');
   } finally {
     document.getElementById('send-btn').disabled = false;
   }
@@ -392,7 +417,7 @@ async function faceSwapDetect() {
   state.files = [];
   document.getElementById('send-btn').disabled = true;
 
-  var ref = addMessage('bot', '<div class="fs-loading">Detecting faces in both images&hellip;</div>');
+  var ref = addMessage('bot', _generatingHTML('Detecting faces in both images'));
 
   var formData = new FormData();
   formData.append('source', sentFiles[0]);
@@ -584,7 +609,7 @@ async function executeFaceSwap() {
     return;
   }
 
-  var ref = addMessage('bot', '<div class="fs-loading">Swapping ' + entries.length + ' face(s)&hellip; This may take a moment.</div>');
+  var ref = addMessage('bot', _generatingHTML('Swapping ' + entries.length + ' face(s) — this may take a moment'));
 
   var mappingsObj = {};
   entries.forEach(function(p) { mappingsObj[p[0]] = p[1]; });
@@ -646,6 +671,7 @@ function newChat() {
   pipeline.id = null;
   pipeline.approvedSet = new Set();
   pipeline.mode = 'manual';
+  pipeline.startMsgRow = null;
   var pp = document.getElementById('pipeline-panel');
   if (pp) { pp.style.display = 'none'; pp.innerHTML = ''; }
   const input = document.getElementById('chat-input');
@@ -671,15 +697,25 @@ var pipeline = {
   id: null,
   pollTimer: null,
   approvedSet: new Set(),
+  clipApprovedSet: new Set(),
   mode: 'manual',
+  startMsgRow: null,
 };
+
+function _removePipelineStartMsg() {
+  if (pipeline.startMsgRow) {
+    try { pipeline.startMsgRow.remove(); } catch (e) {}
+    pipeline.startMsgRow = null;
+  }
+}
 
 function onPipelineStarted(pipelineId, responseText, mode) {
   pipeline.id = pipelineId;
   pipeline.approvedSet = new Set();
   pipeline.mode = mode || 'manual';
   showChat();
-  addMessage('bot', responseText || 'Planning scenes... Generating images now.');
+  var ref = addMessage('bot', responseText || 'Planning scenes... Generating images now.');
+  pipeline.startMsgRow = ref.bubbleEl.parentElement ? ref.bubbleEl.parentElement.parentElement : null;
   renderPipelineLoadingState();
   pipeline.pollTimer = setInterval(function() { pollPipelineStatus(pipelineId); }, 2000);
 }
@@ -700,10 +736,26 @@ async function pollPipelineStatus(pipelineId) {
       renderAutoProgress('Running character consistency QA checks...');
     } else if (pState.status === 'qa_passed') {
       renderAutoProgress('QA passed. Generating video clips — this may take a few minutes...');
-    } else if (pState.status === 'approved' || pState.status === 'clips_ready') {
+    } else if (pState.status === 'approved' && pipeline.mode === 'manual') {
       var doneClips = (pState.scenes || []).filter(function(s) { return s.status === 'clip_ready'; }).length;
       var totalScenes = (pState.scenes || []).length;
-      renderAutoProgress('Generating video clips... (' + doneClips + '/' + totalScenes + ' done)');
+      var panel = getPipelinePanel();
+      panel.innerHTML = _pipelineLoadingHTML('Generating video clips (' + doneClips + '/' + totalScenes + ' done)');
+    } else if (pState.status === 'clips_ready' && pipeline.mode === 'manual') {
+      clearInterval(pipeline.pollTimer);
+      pipeline.pollTimer = null;
+      renderClipReviewPanel(pState);
+    } else if (pState.status === 'approved' || pState.status === 'clips_ready') {
+      var doneClips2 = (pState.scenes || []).filter(function(s) { return s.status === 'clip_ready'; }).length;
+      var totalScenes2 = (pState.scenes || []).length;
+      renderAutoProgress('Generating video clips... (' + doneClips2 + '/' + totalScenes2 + ' done)');
+    } else if (pState.status === 'merging') {
+      if (pipeline.mode === 'manual') {
+        var panel2 = getPipelinePanel();
+        panel2.innerHTML = _pipelineLoadingHTML('Merging clips into final video');
+      } else {
+        renderAutoProgress('Merging final video...');
+      }
     } else if (pState.status === 'done') {
       clearInterval(pipeline.pollTimer);
       pipeline.pollTimer = null;
@@ -735,7 +787,7 @@ function renderPipelineLoadingState() {
       '<div class="auto-progress-step" id="auto-step-merge">Merging final video</div>' +
       '</div>';
   } else {
-    panel.innerHTML = '<div class="pipeline-status-msg">Generating scene images, please wait...</div>';
+    panel.innerHTML = _pipelineLoadingHTML('Generating scene images, please wait');
   }
   scrollBottom();
 }
@@ -804,6 +856,7 @@ function buildSceneCardHTML(sceneId, imageUrl, promptText) {
 }
 
 function renderReviewPanel(state) {
+  _removePipelineStartMsg();
   pipeline.approvedSet = new Set();
   var panel = getPipelinePanel();
 
@@ -876,8 +929,9 @@ function approveSelected() {
 }
 
 async function submitApproval(approvedIds) {
+  _removePipelineStartMsg();
   var panel = getPipelinePanel();
-  panel.innerHTML = '<div class="pipeline-status-msg">Generating video clips... this may take a few minutes.</div>';
+  panel.innerHTML = _pipelineLoadingHTML('Generating video clips — this may take a few minutes');
 
   try {
     await fetch('/pipeline/' + pipeline.id + '/approve', {
@@ -1002,10 +1056,486 @@ function renderFinalVideo(state) {
   scrollBottom();
 }
 
+// ── Clip Review UI ────────────────────────────────────────────────────────────
+
+function buildClipCardHTML(sceneId, clipUrl, promptText) {
+  return (
+    '<div class="clip-video-wrap" id="clip-video-wrap-' + sceneId + '">' +
+    '<video controls src="' + clipUrl + '" style="width:100%;display:block;border-radius:0;"></video>' +
+    '<div class="clip-regen-overlay" id="clip-overlay-' + sceneId + '" style="display:none;">' +
+    '<div class="clip-regen-spinner"></div>' +
+    '<span class="clip-regen-overlay-msg">Regenerating...</span>' +
+    '</div>' +
+    '</div>' +
+    '<p class="scene-prompt">' + escapeHtml(promptText) + '</p>' +
+    '<div class="scene-actions" id="clip-actions-' + sceneId + '">' +
+    '<button class="btn-approve" onclick="toggleClipApprove(' + sceneId + ', this)">Approve</button>' +
+    '<button class="btn-scene-regen" onclick="showClipRegenInput(' + sceneId + ')">Regenerate</button>' +
+    '</div>' +
+    '<div class="clip-regen-box" id="clip-regen-box-' + sceneId + '" style="display:none;">' +
+    '<textarea class="scene-edit-input" id="clip-regen-input-' + sceneId + '" rows="2" placeholder="Describe what to change (e.g. make it daytime, add more movement)"></textarea>' +
+    '<div class="scene-edit-actions">' +
+    '<button class="btn-edit-submit" onclick="submitClipRegenInput(' + sceneId + ')">Regenerate</button>' +
+    '<button class="btn-edit-cancel" onclick="cancelClipRegenInput(' + sceneId + ')">Cancel</button>' +
+    '</div>' +
+    '</div>'
+  );
+}
+
+function renderClipReviewPanel(state) {
+  _removePipelineStartMsg();
+  pipeline.clipApprovedSet = new Set();
+  var panel = getPipelinePanel();
+
+  // Sort scenes by id so they display in story order
+  var sortedScenes = (state.scenes || []).slice().sort(function(a, b) { return a.id - b.id; });
+
+  var cards = sortedScenes.map(function(scene) {
+    var sceneLabel = 'Scene ' + (scene.id + 1);
+    if (scene.status === 'failed') {
+      return (
+        '<div class="scene-card scene-failed" id="clip-card-' + scene.id + '" data-prompt="' + escapeHtml(scene.prompt) + '">' +
+        '<div class="clip-label">' + escapeHtml(sceneLabel) + '</div>' +
+        '<div class="scene-fail-msg">Clip generation failed.</div>' +
+        '<p class="scene-prompt">' + escapeHtml(scene.prompt) + '</p>' +
+        '<div class="scene-actions" id="clip-actions-' + scene.id + '">' +
+        '<button class="btn-scene-regen" onclick="showClipRegenInput(' + scene.id + ')">Retry with changes</button>' +
+        '</div>' +
+        '<div class="clip-regen-box" id="clip-regen-box-' + scene.id + '" style="display:none;">' +
+        '<textarea class="scene-edit-input" id="clip-regen-input-' + scene.id + '" rows="2" placeholder="Describe what to change (optional — leave blank to retry as-is)"></textarea>' +
+        '<div class="scene-edit-actions">' +
+        '<button class="btn-edit-submit" onclick="submitClipRegenInput(' + scene.id + ')">Regenerate</button>' +
+        '<button class="btn-edit-cancel" onclick="cancelClipRegenInput(' + scene.id + ')">Cancel</button>' +
+        '</div>' +
+        '</div>' +
+        '</div>'
+      );
+    }
+    if (!scene.clip_url) {
+      return (
+        '<div class="scene-card" id="clip-card-' + scene.id + '" data-prompt="' + escapeHtml(scene.prompt) + '">' +
+        '<div class="clip-label">' + escapeHtml(sceneLabel) + '</div>' +
+        '<div class="scene-regen-msg">Clip not available.</div>' +
+        '</div>'
+      );
+    }
+    return (
+      '<div class="scene-card" id="clip-card-' + scene.id + '" data-prompt="' + escapeHtml(scene.prompt) + '">' +
+      '<div class="clip-label">' + escapeHtml(sceneLabel) + '</div>' +
+      buildClipCardHTML(scene.id, scene.clip_url, scene.prompt) +
+      '</div>'
+    );
+  }).join('');
+
+  panel.innerHTML =
+    '<div class="review-header">' +
+    '<h3>Review your clips</h3>' +
+    '<p>Approve the clips you want in the final video, then click Merge &amp; Export.</p>' +
+    '</div>' +
+    '<div class="scene-grid">' + cards + '</div>' +
+    '<div class="review-footer">' +
+    '<button class="btn-proceed-all" onclick="approveAllClips()">Approve All &amp; Merge</button>' +
+    '<button class="btn-proceed-selected" onclick="mergeSelectedClips()">Merge Approved</button>' +
+    '</div>';
+
+  scrollBottom();
+}
+
+function toggleClipApprove(sceneId, btn) {
+  var card = document.getElementById('clip-card-' + sceneId);
+  if (pipeline.clipApprovedSet.has(sceneId)) {
+    pipeline.clipApprovedSet.delete(sceneId);
+    btn.textContent = 'Approve';
+    if (card) card.classList.remove('approved');
+  } else {
+    pipeline.clipApprovedSet.add(sceneId);
+    btn.textContent = 'Approved';
+    if (card) card.classList.add('approved');
+  }
+}
+
+function approveAllClips() {
+  var allIds = Array.from(document.querySelectorAll('[id^="clip-card-"]'))
+    .map(function(el) { return parseInt(el.id.replace('clip-card-', ''), 10); })
+    .filter(function(id) { return !isNaN(id); });
+  if (allIds.length === 0) {
+    addMessage('bot', 'No clips available to merge.');
+    return;
+  }
+  submitClipApproval(allIds);
+}
+
+function mergeSelectedClips() {
+  if (!pipeline.clipApprovedSet || pipeline.clipApprovedSet.size === 0) {
+    addMessage('bot', 'Please approve at least one clip first.');
+    return;
+  }
+  submitClipApproval(Array.from(pipeline.clipApprovedSet));
+}
+
+async function submitClipApproval(approvedIds) {
+  var panel = getPipelinePanel();
+  panel.innerHTML = _pipelineLoadingHTML('Merging clips into final video');
+
+  try {
+    await fetch('/pipeline/' + pipeline.id + '/approve-clips', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approved_scene_ids: approvedIds }),
+    });
+  } catch (err) {
+    renderPipelineError('Failed to start merge: ' + err.message);
+    return;
+  }
+
+  // Resume polling — waiting for 'done' status
+  pipeline.pollTimer = setInterval(function() { pollPipelineStatus(pipeline.id); }, 3000);
+}
+
+function showClipRegenInput(sceneId) {
+  var box = document.getElementById('clip-regen-box-' + sceneId);
+  if (box) {
+    box.style.display = 'block';
+    var input = document.getElementById('clip-regen-input-' + sceneId);
+    if (input) input.focus();
+  }
+}
+
+function cancelClipRegenInput(sceneId) {
+  var box = document.getElementById('clip-regen-box-' + sceneId);
+  if (box) {
+    box.style.display = 'none';
+    var input = document.getElementById('clip-regen-input-' + sceneId);
+    if (input) input.value = '';
+  }
+}
+
+async function submitClipRegenInput(sceneId) {
+  var inputEl = document.getElementById('clip-regen-input-' + sceneId);
+  var instruction = inputEl ? inputEl.value.trim() : '';
+
+  // Hide the input box
+  cancelClipRegenInput(sceneId);
+
+  // Remove from approved set while regenerating
+  if (pipeline.clipApprovedSet) pipeline.clipApprovedSet.delete(sceneId);
+
+  // Show overlay over the video (if video exists), disable action buttons
+  var overlay = document.getElementById('clip-overlay-' + sceneId);
+  var actions = document.getElementById('clip-actions-' + sceneId);
+  if (overlay) overlay.style.display = 'flex';
+  if (actions) {
+    var btns = actions.querySelectorAll('button');
+    btns.forEach(function(b) { b.disabled = true; });
+  }
+
+  try {
+    await fetch('/pipeline/' + pipeline.id + '/regenerate-clip/' + sceneId, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instruction: instruction }),
+    });
+  } catch (err) {
+    _onClipRegenFailed(sceneId, 'Request failed: ' + err.message);
+    return;
+  }
+
+  // Poll for completion
+  var checkTimer = setInterval(async function() {
+    try {
+      var res = await fetch('/pipeline/' + pipeline.id + '/status');
+      var state = await res.json();
+      var scene = (state.scenes || []).find(function(s) { return s.id === sceneId; });
+      if (!scene) return;
+
+      if (scene.status === 'clip_ready' && scene.clip_url) {
+        clearInterval(checkTimer);
+        var card = document.getElementById('clip-card-' + sceneId);
+        if (card) {
+          // Swap only the video src — keep the rest of the card intact
+          var video = card.querySelector('video');
+          if (video) {
+            video.src = scene.clip_url;
+            video.load();
+          } else {
+            // Card was a failed card with no video; rebuild it fully
+            card.className = 'scene-card';
+            var pt = card.dataset.prompt || scene.prompt || '';
+            card.innerHTML =
+              '<div class="clip-label">Scene ' + (sceneId + 1) + '</div>' +
+              buildClipCardHTML(sceneId, scene.clip_url, pt);
+            return;
+          }
+          // Hide overlay, re-enable actions
+          var ov = document.getElementById('clip-overlay-' + sceneId);
+          if (ov) ov.style.display = 'none';
+          var act = document.getElementById('clip-actions-' + sceneId);
+          if (act) {
+            act.querySelectorAll('button').forEach(function(b) { b.disabled = false; });
+          }
+          card.className = 'scene-card';
+        }
+      } else if (scene.status === 'failed') {
+        clearInterval(checkTimer);
+        _onClipRegenFailed(sceneId, 'Generation failed. Try again.');
+      }
+      // status === 'regenerating' → keep polling silently
+    } catch (err) {
+      console.error('[Pipeline] clip regen poll error:', err);
+    }
+  }, 3000);
+}
+
+function _onClipRegenFailed(sceneId, msg) {
+  // Hide overlay, re-enable actions, show error in the regen box
+  var overlay = document.getElementById('clip-overlay-' + sceneId);
+  if (overlay) overlay.style.display = 'none';
+  var actions = document.getElementById('clip-actions-' + sceneId);
+  if (actions) actions.querySelectorAll('button').forEach(function(b) { b.disabled = false; });
+  var box = document.getElementById('clip-regen-box-' + sceneId);
+  if (box) {
+    box.style.display = 'block';
+    var input = document.getElementById('clip-regen-input-' + sceneId);
+    if (input) input.placeholder = msg;
+  }
+}
+
+// ── End Clip Review UI ────────────────────────────────────────────────────────
+
 function renderPipelineError(msg) {
   var panel = getPipelinePanel();
   panel.innerHTML = '<div class="pipeline-error-msg">' + escapeHtml(msg || 'Something went wrong. Please try again.') + '</div>';
 }
 
 // ── End Agentic Video Pipeline UI ─────────────────────────────────────────────
+
+// ============================================================================
+// EROS UNIVERSE THEME — THREE.JS ANIMATED BACKGROUND
+// ============================================================================
+
+function initThreeBackground() {
+    var canvas = document.getElementById('canvas-background');
+    if (!canvas || typeof THREE === 'undefined') return;
+
+    var scene = new THREE.Scene();
+    var camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+
+    var renderer = new THREE.WebGLRenderer({
+        canvas: canvas,
+        alpha: true,
+        antialias: true
+    });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+    var particlesCount = 120;
+    var positions = new Float32Array(particlesCount * 3);
+    var colors = new Float32Array(particlesCount * 3);
+    var velocities = [];
+
+    var limeColor = new THREE.Color(0xA9E027);
+    var cyanColor = new THREE.Color(0x00A2FF);
+
+    for (var i = 0; i < particlesCount; i++) {
+        var i3 = i * 3;
+        positions[i3]     = (Math.random() - 0.5) * 30;
+        positions[i3 + 1] = (Math.random() - 0.5) * 30;
+        positions[i3 + 2] = (Math.random() - 0.5) * 20;
+
+        velocities.push({
+            x: (Math.random() - 0.5) * 0.015,
+            y: (Math.random() - 0.5) * 0.015,
+            z: (Math.random() - 0.5) * 0.01
+        });
+
+        var t = Math.random();
+        var color = new THREE.Color().lerpColors(limeColor, cyanColor, t);
+        colors[i3]     = color.r;
+        colors[i3 + 1] = color.g;
+        colors[i3 + 2] = color.b;
+    }
+
+    var particlesGeometry = new THREE.BufferGeometry();
+    particlesGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    particlesGeometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+    var particlesMaterial = new THREE.PointsMaterial({
+        size: 0.1,
+        vertexColors: true,
+        transparent: true,
+        opacity: 0.6,
+        blending: THREE.AdditiveBlending,
+        sizeAttenuation: true
+    });
+
+    var particles = new THREE.Points(particlesGeometry, particlesMaterial);
+    scene.add(particles);
+
+    var shapes = [];
+
+    var torusGeo = new THREE.TorusGeometry(2.5, 0.2, 16, 80);
+    var torusMat = new THREE.MeshBasicMaterial({ color: 0xA9E027, wireframe: true, transparent: true, opacity: 0.08 });
+    var torus = new THREE.Mesh(torusGeo, torusMat);
+    torus.position.set(-9, 3, -8);
+    scene.add(torus);
+    shapes.push(torus);
+
+    var icoGeo = new THREE.IcosahedronGeometry(1.8, 0);
+    var icoMat = new THREE.MeshBasicMaterial({ color: 0x00A2FF, wireframe: true, transparent: true, opacity: 0.1 });
+    var ico = new THREE.Mesh(icoGeo, icoMat);
+    ico.position.set(9, -4, -10);
+    scene.add(ico);
+    shapes.push(ico);
+
+    var octGeo = new THREE.OctahedronGeometry(1.2, 0);
+    var octMat = new THREE.MeshBasicMaterial({ color: 0xA9E027, wireframe: true, transparent: true, opacity: 0.06 });
+    var oct = new THREE.Mesh(octGeo, octMat);
+    oct.position.set(4, 6, -12);
+    scene.add(oct);
+    shapes.push(oct);
+
+    var ringGeo = new THREE.RingGeometry(1.5, 2, 32);
+    var ringMat = new THREE.MeshBasicMaterial({ color: 0x00A2FF, wireframe: true, transparent: true, opacity: 0.06, side: THREE.DoubleSide });
+    var ring = new THREE.Mesh(ringGeo, ringMat);
+    ring.position.set(-6, -5, -10);
+    scene.add(ring);
+    shapes.push(ring);
+
+    camera.position.z = 12;
+
+    var mouseX = 0, mouseY = 0;
+    document.addEventListener('mousemove', function(e) {
+        mouseX = (e.clientX / window.innerWidth) * 2 - 1;
+        mouseY = -(e.clientY / window.innerHeight) * 2 + 1;
+    });
+
+    var clock = new THREE.Clock();
+
+    function animate() {
+        requestAnimationFrame(animate);
+        var elapsed = clock.getElapsedTime();
+
+        var pos = particles.geometry.attributes.position.array;
+        for (var j = 0; j < particlesCount; j++) {
+            var j3 = j * 3;
+            pos[j3]     += velocities[j].x;
+            pos[j3 + 1] += velocities[j].y;
+            pos[j3 + 2] += velocities[j].z;
+
+            if (Math.abs(pos[j3]) > 15)     velocities[j].x *= -1;
+            if (Math.abs(pos[j3 + 1]) > 15) velocities[j].y *= -1;
+            if (Math.abs(pos[j3 + 2]) > 10) velocities[j].z *= -1;
+        }
+        particles.geometry.attributes.position.needsUpdate = true;
+
+        particles.rotation.y = elapsed * 0.02;
+        particles.rotation.x = Math.sin(elapsed * 0.01) * 0.1;
+
+        shapes.forEach(function(shape, idx) {
+            shape.rotation.x = elapsed * (0.08 + idx * 0.03);
+            shape.rotation.y = elapsed * (0.12 + idx * 0.02);
+            shape.rotation.z = elapsed * 0.05;
+            shape.position.y += Math.sin(elapsed * 0.5 + idx) * 0.002;
+        });
+
+        camera.position.x += (mouseX * 0.6 - camera.position.x) * 0.03;
+        camera.position.y += (mouseY * 0.6 - camera.position.y) * 0.03;
+        camera.lookAt(scene.position);
+
+        renderer.render(scene, camera);
+    }
+
+    animate();
+
+    window.addEventListener('resize', function() {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+}
+
+// ============================================================================
+// EROS UNIVERSE THEME — TOAST NOTIFICATIONS
+// ============================================================================
+
+function showToast(message, type) {
+    type = type || 'info';
+    var container = document.getElementById('toastContainer');
+    if (!container) return;
+
+    var toast = document.createElement('div');
+    toast.className = 'toast toast-' + type;
+
+    var icons = {
+        success: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="toast-icon" style="color: var(--status-success);"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>',
+        error: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="toast-icon" style="color: var(--status-error);"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>',
+        warning: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="toast-icon" style="color: var(--status-warning);"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>',
+        info: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="toast-icon" style="color: var(--eros-cyan);"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>'
+    };
+
+    toast.innerHTML = (icons[type] || icons.info) + '<span>' + message + '</span>';
+    container.appendChild(toast);
+
+    setTimeout(function() {
+        toast.classList.add('removing');
+        setTimeout(function() { toast.remove(); }, 300);
+    }, 4000);
+}
+
+// ============================================================================
+// EROS UNIVERSE THEME — BUTTON RIPPLE EFFECT
+// ============================================================================
+
+function initRippleEffect() {
+    document.addEventListener('click', function(e) {
+        var btn = e.target.closest('.send-btn, .btn-approve, .btn-proceed-all, .new-chat-btn');
+        if (!btn) return;
+
+        var rect = btn.getBoundingClientRect();
+        var ripple = document.createElement('span');
+        ripple.className = 'btn-ripple';
+        var size = Math.max(rect.width, rect.height);
+        ripple.style.width = ripple.style.height = size + 'px';
+        ripple.style.left = e.clientX - rect.left - size / 2 + 'px';
+        ripple.style.top = e.clientY - rect.top - size / 2 + 'px';
+        btn.appendChild(ripple);
+
+        setTimeout(function() { ripple.remove(); }, 600);
+    });
+}
+
+// ============================================================================
+// EROS UNIVERSE THEME — INITIALIZATION
+// ============================================================================
+
+document.addEventListener('DOMContentLoaded', function() {
+    initThreeBackground();
+    initRippleEffect();
+
+    document.querySelectorAll('img').forEach(function(img) {
+        if (img.classList.contains('logo-img')) return;
+        img.style.opacity = '0';
+        img.style.transition = 'opacity 0.4s ease';
+        if (img.complete) {
+            img.style.opacity = '1';
+        } else {
+            img.addEventListener('load', function() { img.style.opacity = '1'; });
+            img.addEventListener('error', function() { img.style.opacity = '1'; });
+        }
+    });
+});
+
+// ============================================================================
+// EROS UNIVERSE — CONSOLE BRANDING
+// ============================================================================
+
+console.log(
+    '%c EROS UNIVERSE %c Creator Agent ',
+    'font-size: 14px; font-weight: bold; background: linear-gradient(135deg, #A9E027 0%, #00A2FF 100%); color: #06060C; padding: 8px 16px; border-radius: 6px 0 0 6px;',
+    'font-size: 14px; font-weight: 500; background: #1A1A2E; color: #A0A0C0; padding: 8px 16px; border-radius: 0 6px 6px 0; border: 1px solid #2A2A3C;'
+);
+
+window.ErosUtils = {
+    showToast: showToast
+};
 

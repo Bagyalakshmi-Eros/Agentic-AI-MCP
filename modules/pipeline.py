@@ -215,6 +215,7 @@ async def run_image_to_video_phase(pipeline_id: str, approved_ids: list) -> dict
                         "prompt": scene["prompt"],
                         "image_path": scene["image_path"],
                         "duration": clip_duration,
+                        "scene_number": scene["id"],
                     }),
                     timeout=660.0,
                 )
@@ -338,13 +339,17 @@ async def run_full_auto_pipeline(pipeline_id: str) -> str:
 async def merge_clips(pipeline_id: str) -> str:
     """
     Merge all clip_ready scene clips into a single video using ffmpeg concat.
+    Clips are sorted by scene ID so they always appear in story order.
     Returns the local path of the final merged video.
     """
     state = await load_state(pipeline_id)
     if not state:
         raise ValueError(f"Pipeline {pipeline_id} not found")
 
-    ready_scenes = [s for s in state["scenes"] if s["status"] == "clip_ready"]
+    ready_scenes = sorted(
+        [s for s in state["scenes"] if s["status"] == "clip_ready"],
+        key=lambda s: s["id"],
+    )
     if not ready_scenes:
         raise ValueError("No clips available to merge")
 
@@ -353,6 +358,51 @@ async def merge_clips(pipeline_id: str) -> str:
 
     with open(concat_list_path, "w") as f:
         f.write("\n".join([f"file '{s['clip_path']}'" for s in ready_scenes]))
+
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+        "-i", concat_list_path, "-c", "copy", output_path,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, stderr = await proc.communicate()
+
+    try:
+        os.remove(concat_list_path)
+    except OSError:
+        pass
+
+    if proc.returncode != 0:
+        await update_pipeline_status(pipeline_id, "failed")
+        raise RuntimeError(f"ffmpeg merge failed: {stderr.decode()}")
+
+    await update_pipeline_status(pipeline_id, "done")
+    await persist_completed_pipeline(pipeline_id, final_video_url=output_path)
+    return output_path
+
+
+async def merge_approved_clips(pipeline_id: str, approved_scene_ids: list) -> str:
+    """
+    Merge only the user-approved clips (from the clip review step) in scene order.
+    Returns the local path of the final merged video.
+    """
+    state = await load_state(pipeline_id)
+    if not state:
+        raise ValueError(f"Pipeline {pipeline_id} not found")
+
+    approved_set = set(approved_scene_ids)
+    scenes_to_merge = sorted(
+        [s for s in state["scenes"] if s["id"] in approved_set and s["status"] == "clip_ready"],
+        key=lambda s: s["id"],
+    )
+    if not scenes_to_merge:
+        raise ValueError("No approved clip_ready scenes to merge")
+
+    concat_list_path = f"/tmp/concat_{pipeline_id}.txt"
+    output_path = str(OUTPUT_DIR / f"final_{pipeline_id}.mp4")
+
+    with open(concat_list_path, "w") as f:
+        f.write("\n".join([f"file '{s['clip_path']}'" for s in scenes_to_merge]))
 
     proc = await asyncio.create_subprocess_exec(
         "ffmpeg", "-y", "-f", "concat", "-safe", "0",
